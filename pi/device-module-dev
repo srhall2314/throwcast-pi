@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""
+device-module-dev: try a device module on your own computer, no Pi and no Kyle account needed. Standard library only.
+Runs on Linux and macOS (Python 3.9+). Copy it beside device_module.py, or run it from this folder.
+
+  device-module-dev check <folder>                  start the module, check what it declares as Kyle will, show what an AI sees
+  device-module-dev call <folder> <tool> [json]     one tool call, as Kyle's device_action makes it: printer.status '{"since": 0}'
+  device-module-dev shell <folder>                  keep it running and type calls: help lists the commands
+
+It starts the module the way the Pi does (its "run" command, in its folder, with DEVICE_MODULE_* set and device_module
+importable) and talks to it over its socket the way the Pi's helper does. Its state goes in <folder>/.dev-state, so it
+persists between runs; delete that folder to start fresh.
+
+A file argument ({"type": "file"}) takes @path: device-module-dev call printer printer.upload '{"file": "@cube.stl"}'.
+The module gets it open over the socket, as on the Pi.
+
+What it can't do here: the Pi's sandbox jobs (Module.sandbox, e.g. the printer's slicer), the groups and network limits
+module.json asks for, and USB detection (the module starts whatever is plugged in). Hardware the module opens must be
+reachable from this computer, or the module must cope with it missing. Then install it on a Pi: copy the folder to
+/opt/device-modules/<name>/ and run `sudo device-module reload`.
+"""
+import getpass, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, '/usr/local/share/kyle-pi')
+import device_module as dm
+
+# Kyle's own checks on a declaration (AiBBS lib/display/device-tools.ts and streams.ts). Keep in step with them.
+TOOL_NAME = re.compile(r'^[a-z][a-z0-9_]{0,29}\.[a-z][a-z0-9_]{0,39}$')
+ARG_NAME = re.compile(r'^[a-z][a-z0-9_]{0,39}$')
+STREAM_NAME = re.compile(r'^[a-z][a-z0-9_.-]{0,39}$')
+MIME = re.compile(r'^[a-z]+/[a-z0-9.+-]+$', re.I)
+ARG_TYPES = ('string', 'number', 'boolean', 'object', 'file')
+STREAM_KINDS = ('transcript', 'audio', 'image', 'video', 'telemetry')
+MAX_TOOLS, MAX_ARGS, MAX_STREAMS, MAX_DATA = 32, 16, 32, 16 * 1024
+
+
+def kyle_problems(name, hello):
+    """What Kyle would refuse or change in this module's hello. [(level, words)]: 'error' is refused, 'note' is changed."""
+    out = []
+    tools, streams = hello.get('tools') or [], hello.get('streams') or []
+    if not isinstance(tools, list) or not isinstance(streams, list):
+        return [('error', 'tools and streams are lists.')]
+    if len(tools) > MAX_TOOLS:
+        out.append(('error', f'{len(tools)} tools: Kyle takes at most {MAX_TOOLS} from the whole Pi, all modules together.'))
+    seen = set()
+    for i, t in enumerate(tools):
+        at = f'tools[{i}]'
+        if not isinstance(t, dict):
+            out.append(('error', f'{at} is an object.'))
+            continue
+        n = t.get('name')
+        at = f'tool {n}' if isinstance(n, str) else at
+        if not isinstance(n, str) or not TOOL_NAME.match(n):
+            out.append(('error', f'{at}: the name is "{name}.action", lowercase letters, digits and _ (action up to 40).'))
+        elif not n.startswith(name + '.'):
+            out.append(('error', f'{at}: every tool starts with "{name}.".'))
+        if n in seen:
+            out.append(('error', f'{at} is declared twice.'))
+        seen.add(n)
+        about = t.get('about')
+        if not isinstance(about, str) or not about.strip():
+            out.append(('error', f'{at}: about says in plain words what it does.'))
+        elif len(about) > 500:
+            out.append(('note', f'{at}: about is {len(about)} characters; Kyle keeps the first 500.'))
+        args = t.get('args') or {}
+        if not isinstance(args, dict):
+            out.append(('error', f'{at}: args is an object of name: {{type, description, ...}}.'))
+            args = {}
+        if len(args) > MAX_ARGS:
+            out.append(('error', f'{at}: {len(args)} args; up to {MAX_ARGS}.'))
+        for k, a in args.items():
+            aat = f'{at} arg {k}'
+            if not ARG_NAME.match(k):
+                out.append(('error', f'{aat}: lowercase letters, digits and _.'))
+            if not isinstance(a, dict):
+                out.append(('error', f'{aat} is {{type, description, required?, enum?, min?, max?, maxLength?}}.'))
+                continue
+            if a.get('type') not in ARG_TYPES:
+                out.append(('error', f'{aat}: type is one of {", ".join(ARG_TYPES)}.'))
+            d = a.get('description')
+            if not isinstance(d, str) or not d.strip():
+                out.append(('error', f'{aat}: description says in plain words what it is.'))
+            elif len(d) > 300:
+                out.append(('note', f'{aat}: description is {len(d)} characters; Kyle keeps the first 300.'))
+            if 'required' in a and not isinstance(a['required'], bool):
+                out.append(('error', f'{aat}: required is true or false.'))
+            if 'enum' in a:
+                e = a['enum']
+                if a.get('type') != 'string' or not isinstance(e, list) or not e or len(e) > 30 \
+                        or any(not isinstance(x, str) or not x or len(x) > 60 for x in e):
+                    out.append(('error', f'{aat}: enum is a list of up to 30 strings, on a string arg.'))
+            for lim in ('min', 'max', 'maxLength'):
+                if lim in a and (isinstance(a[lim], bool) or not isinstance(a[lim], (int, float))):
+                    out.append(('error', f'{aat}: {lim} is a number.'))
+        ttl = t.get('ttl')
+        if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not 5 <= ttl <= 120):
+            out.append(('error', f'{at}: ttl is seconds, 5 to 120.'))
+    if len(streams) > MAX_STREAMS:
+        out.append(('error', f'{len(streams)} streams: at most {MAX_STREAMS}.'))
+    for i, s in enumerate(streams):
+        if not isinstance(s, dict):
+            out.append(('error', f'streams[{i}] is an object.'))
+            continue
+        n = s.get('name')
+        at = f'stream {n}'
+        if not isinstance(n, str) or not STREAM_NAME.match(n):
+            out.append(('error', f'{at}: the name is lowercase letters, digits, _ . and -, up to 40.'))
+        if s.get('kind') not in STREAM_KINDS:
+            out.append(('note', f'{at}: kind is one of {", ".join(STREAM_KINDS)}; Kyle reads it as telemetry.'))
+        if 'schema' in s and len(json.dumps(s['schema'])) > MAX_DATA:
+            out.append(('error', f'{at}: schema is over 16 KB.'))
+        if 'media' in s and not (isinstance(s['media'], str) and MIME.match(s['media'])):
+            out.append(('error', f'{at}: media is a MIME type, like "image/jpeg".'))
+    return out
+
+
+class Running:
+    """The module, started as the Pi starts it."""
+
+    def __init__(self, folder):
+        self.folder = os.path.abspath(folder)
+        self.manifest = dm.read_manifest(self.folder)
+        self.name = self.manifest['name']
+        self.state = os.path.join(self.folder, '.dev-state')
+        os.makedirs(self.state, mode=0o700, exist_ok=True)
+        self.tmp = tempfile.mkdtemp(prefix='dm-')       # short: a socket path has a ~100 character limit
+        self.sock = os.path.join(self.tmp, 'module.sock')
+        self.log = os.path.join(self.tmp, 'module.log')
+        env = {**os.environ, 'DEVICE_MODULE_NAME': self.name, 'DEVICE_MODULE_DIR': self.folder,
+               'DEVICE_MODULE_STATE': self.state, 'DEVICE_MODULE_SOCKET': self.sock,
+               'DEVICE_MODULE_DEV_CALLER': getpass.getuser(), 'PYTHONDONTWRITEBYTECODE': '1',
+               'PYTHONPATH': HERE + (os.pathsep + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else '')}
+        self.out = open(self.log, 'w')
+        self.proc = subprocess.Popen(self.manifest['run'], cwd=self.folder, env=env, stdout=self.out, stderr=subprocess.STDOUT)
+        for _ in range(100):
+            if os.path.exists(self.sock) or self.proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        if not os.path.exists(self.sock):
+            self.close()
+            raise SystemExit(f'{self.name} didn\'t open its socket in 10 s.\n--- its output ---\n{self.output()}')
+
+    def ask(self, msg, fds=(), timeout=120):
+        r = dm.call(self.sock, msg, fds=fds, timeout=timeout)
+        if not isinstance(r, dict) or 'ok' not in r:
+            raise dm.IPCError('bad_answer', f'An answer is {{ok, value}} or {{ok: false, code, error}}; it sent {str(r)[:200]}')
+        return r
+
+    def output(self):
+        try:
+            with open(self.log) as f:
+                return f.read()[-4000:]
+        except OSError:
+            return ''
+
+    def close(self):
+        if self.proc.poll() is None:
+            try:
+                dm.call(self.sock, {'op': 'stop'}, timeout=20)
+            except dm.IPCError:
+                pass
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.out.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def show_for_ai(hello):
+    """Roughly what Kyle shows an AI for this module (devices, live.start)."""
+    lines = [f'{hello.get("title") or hello.get("name")} ({hello.get("name")} {hello.get("version")}), the device\'s own words:',
+             f'  about: {hello.get("about") or "(none)"}']
+    if hello.get('instructions'):
+        lines.append('  instructions:')
+        lines += ['    ' + l for l in str(hello['instructions']).splitlines()]
+    lines.append('  tools (called with device_action):')
+    for t in hello.get('tools') or []:
+        lines.append(f'    {t.get("name")}: {t.get("about")}  [ttl {t.get("ttl", 30)} s]')
+        for k, a in (t.get('args') or {}).items():
+            extra = ''.join(f', {x} {a[x]}' for x in ('enum', 'min', 'max', 'maxLength') if x in a)
+            lines.append(f'      {k} ({a.get("type")}{", required" if a.get("required") else ""}{extra}): {a.get("description")}')
+    if not hello.get('tools'):
+        lines.append('    (none: the module says its hardware isn\'t answering, or declares no tools)')
+    lines.append('  streams (sent in a live session):')
+    for s in hello.get('streams') or []:
+        lines.append(f'    {s.get("name")} [{s.get("kind", "telemetry")}]: {s.get("about", "")}')
+    if not hello.get('streams'):
+        lines.append('    (none)')
+    return '\n'.join(lines)
+
+
+def check_state(m, hello):
+    """state: busy, rev, a reading that fits a declared stream, a status card."""
+    problems = []
+    st = m.ask({'op': 'state'})
+    if not st['ok']:
+        return st, [('error', f'state failed: {st.get("error")}')]
+    v = st.get('value') or {}
+    rd = v.get('reading')
+    if rd is not None:
+        names = {s.get('name') for s in hello.get('streams') or []}
+        if not isinstance(rd, dict) or not isinstance(rd.get('stream'), str) or not isinstance(rd.get('data'), dict):
+            problems.append(('error', f'reading is {{stream, data}} with data an object; the Pi drops {str(rd)[:120]}'))
+        elif rd['stream'] not in names:
+            problems.append(('note', f'reading is for stream "{rd["stream"]}", which hello doesn\'t declare now; '
+                                     'the AI gets it without its name, kind or about.'))
+        elif len(json.dumps(rd.get('data'))) > MAX_DATA:
+            problems.append(('error', 'a reading\'s data is over 16 KB.'))
+    return st, problems
+
+
+def file_arg(path):
+    """@path: a file argument as the Pi hands it over: (spec, fd)."""
+    path = os.path.expanduser(path)
+    with open(path, 'rb') as f:
+        data = f.read()
+    fd = os.open(path, os.O_RDONLY)
+    return {'id': 'dev-' + hashlib.sha256(data).hexdigest()[:12], 'name': os.path.basename(path), 'type': '',
+            'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}, fd
+
+
+def run_tool(m, tool, args):
+    if '.' not in tool:
+        tool = f'{m.name}.{tool}'
+    mod, action = tool.split('.', 1)
+    if mod != m.name:
+        raise SystemExit(f'This module\'s tools start with "{m.name}.".')
+    out, fds = {}, []
+    try:
+        for k, v in (args or {}).items():
+            if isinstance(v, str) and v.startswith('@'):
+                spec, fd = file_arg(v[1:])
+                fds.append(fd)
+                out[k] = {**spec, 'fd': len(fds) - 1}
+            else:
+                out[k] = v
+        t0 = time.time()
+        r = m.ask({'op': 'run', 'action': action, 'args': out}, fds=fds)
+        took = time.time() - t0
+    finally:
+        for fd in fds:
+            os.close(fd)
+    size = len(json.dumps(r.get('value')))
+    print(json.dumps(r.get('value') if r['ok'] else {'code': r.get('code'), 'error': r.get('error')}, indent=2, ensure_ascii=False))
+    print(f'(ok, {took:.1f} s, {size} bytes{"; over 16 KB, Kyle refuses it" if size > MAX_DATA else ""})' if r['ok']
+          else f'(failed, {took:.1f} s)')
+    return r['ok']
+
+
+def parse_args(text):
+    if not text:
+        return {}
+    a = json.loads(text)
+    if not isinstance(a, dict):
+        raise ValueError('args are a JSON object')
+    return a
+
+
+def report(m, hello):
+    problems = kyle_problems(m.name, hello)
+    if hello.get('name') != m.name:
+        problems.append(('error', f'hello says name {hello.get("name")}, module.json says {m.name}.'))
+    _, more = check_state(m, hello)
+    problems += more
+    print(show_for_ai(hello))
+    print()
+    for level, words in problems:
+        print(('Kyle refuses: ' if level == 'error' else 'Note: ') + words)
+    if not problems:
+        print('Kyle would take this declaration as it is.')
+    return not any(l == 'error' for l, _ in problems)
+
+
+HELP = '''  <tool> [json]     call a tool: status, or printer.status {"since": 0}; @path for a file argument
+  hello             what it declares (checked again)
+  state             busy, rev, reading, status card
+  outbox            notices waiting for the owner's Inbox
+  output            what the module printed
+  quit              stop it (op stop) and leave'''
+
+
+def shell(m, hello):
+    print(f'{m.name} is running. Type help.')
+    while True:
+        try:
+            line = input(f'{m.name}> ').strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if not line:
+            continue
+        cmd, _, rest = line.partition(' ')
+        try:
+            if cmd in ('quit', 'exit'):
+                return
+            if cmd == 'help':
+                print(HELP)
+            elif cmd == 'hello':
+                r = m.ask({'op': 'hello'})
+                report(m, r.get('value') or {})
+            elif cmd in ('state', 'outbox'):
+                print(json.dumps(m.ask({'op': cmd}).get('value'), indent=2, ensure_ascii=False))
+            elif cmd == 'output':
+                print(m.output())
+            else:
+                run_tool(m, cmd, parse_args(rest.strip()))
+        except (ValueError, dm.IPCError, OSError) as e:
+            print('Error:', e)
+        if m.proc.poll() is not None:
+            print(f'{m.name} exited ({m.proc.returncode}).\n--- its output ---\n{m.output()}')
+            return
+
+
+def main(argv):
+    if len(argv) < 2 or argv[0] not in ('check', 'call', 'shell'):
+        print(__doc__.strip().split('\n\n')[1])
+        return 2
+    cmd, folder = argv[0], argv[1]
+    try:
+        m = Running(folder)
+    except dm.ManifestError as e:
+        print('module.json is not right:', e)
+        return 1
+    try:
+        r = m.ask({'op': 'hello'}, timeout=30)
+        if not r['ok']:
+            print('hello failed:', r.get('error'))
+            return 1
+        hello = r.get('value') or {}
+        if cmd == 'check':
+            return 0 if report(m, hello) else 1
+        if cmd == 'call':
+            if len(argv) < 3:
+                print('Which tool? device-module-dev call <folder> <tool> [json]')
+                return 2
+            return 0 if run_tool(m, argv[2], parse_args(argv[3] if len(argv) > 3 else '')) else 1
+        ok = report(m, hello)
+        print()
+        shell(m, hello)
+        return 0 if ok else 1
+    except dm.IPCError as e:
+        print(f'{m.name} didn\'t answer: {e}\n--- its output ---\n{m.output()}')
+        return 1
+    finally:
+        m.close()
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,2479 @@
+#!/usr/bin/env python3
+"""
+kyle-pi-helper: the Pi's native half, beside Chromium (kyle-kiosk). Standard library only.
+
+Since 0.15 (review A1) it runs as kyle-helper, not root, and Chromium as kyle, not pi. What needs root (Wi-Fi, the time
+zone, restart and reset, updates, restarting the kiosk) it asks kyle-pi-root for over a socket; each device module is its
+own service (device-module@<name>, as dm-<name>). The source keys are in its own state folder, /var/lib/kyle-pi/screen, which
+only kyle-helper can read.
+
+It talks to the kiosk's Chromium over its local debugging port (CDP, 127.0.0.1:9222):
+
+- Watchdog. Every 5 s it asks the page for nothing. If the page doesn't answer for
+  20 s (an agent's drawing stuck in a loop, say), it restarts the kiosk service. The
+  screen's cookie is in Chromium's profile on disk, so it comes back as the same
+  screen, in its live session.
+- Native bridge. It gives the page window.KyleNative, as the Android app and Kyle
+  Player do. What it runs, as the Android app 0.6 does:
+  - live.look (kyle-display/LIVE_SESSIONS.md, step 4): Chromium's own screenshot,
+    posted to /screen/capture as the screen.
+  - chime.play: the Android app's three sounds, made here and played over HDMI (aplay).
+  - screen.sleep and screen.wake: a black cover over the page (on an OLED that's the
+    pixels off), and the monitor's brightness to 0 over DDC/CI (ddcutil), when it
+    answers. Cage can't switch its only output off. A reboot or a restarted helper
+    wakes the screen, as a restarted Android app does.
+  - client.update: starts kyle-update.service, which installs a newer signed release
+    if Kyle has one (and then restarts this helper and the kiosk).
+  - wifi.* (0.13.0): scan, join (a password goes into a root-only NetworkManager keyfile, never a command line or Kyle), status, and open/done
+    to show the Pi's own Wi-Fi page (wifi.html, a file here: it works with no network). When the screen can't load
+    Kyle for a while, the helper shows that page itself, and it goes back to the screen once Kyle answers.
+  - client.restart and client.reset (0.13.0): reboot the Pi; a reset first forgets the screen (Chromium's profile and
+    /var/lib/kyle-pi), so it comes back with a new code. Wi-Fi and the release stay.
+  - clock.zone (0.8.1): the screen's time zone, set on the Kyle web or by the owner's agent;
+    the page sends it when it changes. The system clock follows it (timedatectl), so
+    the page and the apps it runs tell local time.
+  - mic.*, camera.*, sense.* (0.9): in a live session, the screen's mic (speech to text on the Pi), camera
+    (stills for live.look source "camera", people counts) and readings of the room and the Pi. Below, "feeds".
+  - <module>.* (0.17): device modules (/opt/device-modules, module_host.py): each module's tools, by its name. Declared
+    to Kyle while its hardware is there, so an AI calls them with device_action; the answer goes back as the ack's
+    result. Their readings go as their streams in a live session, their notices to the owner's Inbox.
+  - app.* (0.8): screen apps, layer 2 (kyle-display/apps/SPEC.md): the source proxy with
+    the owner's keys, the app store, tts and the report. Below, "screen apps".
+  Anything else, it says it doesn't have. Only the screen page's own frame may call it:
+  an app's sandboxed frame inside it is refused. And only the Kyle screen page itself (the screen's address, on
+  its own origin) or, for wifi.* alone, the Pi's Wi-Fi file: any other page that ends up in the tab gets no
+  bridge, and the tab is sent back to the screen (0.14.1).
+- CEC remote (0.8). The TV's remote, over HDMI-CEC, typed into the page as keys.
+- Boot retry. If the page is Chromium's error page (Wi-Fi not up yet at boot, or the
+  server down), it opens the screen again every 15 s.
+"""
+import base64, json, math, os, random, re, socket, struct, subprocess, sys, threading, time, urllib.request, wave
+
+sys.path[:0] = [os.path.dirname(os.path.realpath(__file__)), '/usr/local/share/kyle-pi']
+import device_module, kyle_ipc, module_host
+
+CDP = ('127.0.0.1', 9222)
+
+
+def release_screen_url():
+    """The release's own KYLE_SCREEN_URL, from its kyle-screen.conf (installed as /usr/local/share/kyle-pi/kyle-screen.conf,
+    next to this file in a checkout): the one place the server's address is written down. /etc/kyle-screen.conf, which
+    systemd passes in as the environment, wins."""
+    for d in (os.path.dirname(os.path.realpath(__file__)), '/usr/local/share/kyle-pi'):
+        try:
+            with open(os.path.join(d, 'kyle-screen.conf')) as f:
+                for line in f:
+                    if line.startswith('KYLE_SCREEN_URL='):
+                        return line.split('=', 1)[1].strip()
+        except OSError:
+            pass
+    return ''
+
+
+SCREEN_URL = os.environ.get('KYLE_SCREEN_URL') or release_screen_url()
+SERVER = SCREEN_URL.rsplit('/screen', 1)[0]
+COOKIE = 'kyle_screen'
+WIFI_PAGE = os.environ.get('KYLE_WIFI_PAGE', '/usr/local/share/kyle-pi/wifi.html')
+
+
+def origin_of(url):
+    """scheme://host[:port] of an http(s) address, lowercased; None for anything else."""
+    import urllib.parse
+    try:
+        u = urllib.parse.urlsplit(url if isinstance(url, str) else '')
+    except ValueError:
+        return None
+    return f'{u.scheme}://{u.netloc.lower()}' if u.scheme in ('http', 'https') and u.hostname else None
+
+
+def path_of(url):
+    import urllib.parse
+    try:
+        return urllib.parse.urlsplit(url if isinstance(url, str) else '').path.rstrip('/')
+    except ValueError:
+        return None
+
+
+SCREEN_ORIGIN, SCREEN_PATH = origin_of(SCREEN_URL), path_of(SCREEN_URL)
+
+
+def page_kind(url, origin=None):
+    """Which of our two pages a document is, by its address: 'screen' (the Kyle screen page, at the screen's own
+    address and nowhere else on that server, which also serves apps and previews), 'wifi' (the Pi's own Wi-Fi file),
+    or None: any other page, which never gets the native bridge. origin, when given, is the document's own origin as
+    Chromium reports it: it must agree, so a sandboxed or framed copy of an address doesn't count."""
+    if not isinstance(url, str):
+        return None
+    if SCREEN_ORIGIN and origin_of(url) == SCREEN_ORIGIN and path_of(url) == SCREEN_PATH:
+        return 'screen' if origin is None or origin == SCREEN_ORIGIN else None
+    if url.split('#', 1)[0].split('?', 1)[0] == 'file://' + WIFI_PAGE:
+        return 'wifi' if origin is None or origin.startswith('file:') else None
+    return None
+CHECK_EVERY, HUNG_AFTER, RETRY_EVERY = 5, 20, 15
+STRAY_AFTER = 10  # seconds on a page that isn't ours before the tab is sent back to the screen
+# The monitor's brightness before screen.sleep, so wake (or the next start) puts it back.
+BRIGHTNESS_FILE = os.path.join(os.environ.get('KYLE_PI_STATE', '/var/lib/kyle-pi/screen'), 'brightness')
+
+COVER = r"""(function () {
+  function add() {
+    if (document.getElementById('kyle-pi-sleep')) return;
+    var d = document.createElement('div');
+    d.id = 'kyle-pi-sleep';
+    d.style.cssText = 'position:fixed;inset:0;background:#000;z-index:2147483647;cursor:none';
+    document.documentElement.appendChild(d);
+  }
+  if (document.documentElement) add(); else document.addEventListener('DOMContentLoaded', add);
+})();"""
+UNCOVER = "(function () { var d = document.getElementById('kyle-pi-sleep'); if (d) d.remove(); })();"
+
+BRIDGE = r"""(function () {
+  // The screen page only: an app's sandboxed frame never gets the native bridge (the helper also
+  // refuses any call that doesn't come from the page's own frame).
+  if (window.KyleNative || window.top !== window) return;
+  var wait = {};
+  window.__kylePiReply = function (id, r) { var f = wait[id]; delete wait[id]; if (f) f(r); };
+  window.KyleNative = { run: function (json) {
+    return new Promise(function (res) {
+      var id = Math.random().toString(36).slice(2);
+      wait[id] = res;
+      kylePiSend(JSON.stringify({ id: id, command: json }));
+    });
+  } };
+})();"""
+
+
+def log(*a):
+    print(time.strftime('%H:%M:%S'), *a, flush=True)
+
+
+# ---- chime: the Android app's sounds (KyleNative.java), as notes {Hz, seconds, loudness 0–1}
+
+RATE = 48000
+SOUNDS = {
+    'chime': [(1318.5, 0.45, 0.8), (1046.5, 0.9, 0.8)],  # E6 then C6, like a doorbell
+    'alert': [(880, 0.16, 0.9), (0, 0.08, 0), (880, 0.16, 0.9), (0, 0.08, 0), (880, 0.16, 0.9)],
+    'soft': [(659.3, 0.7, 0.45)],
+}
+
+
+def sound_file(sound):
+    path = f'/tmp/kyle-pi-{sound}.wav'
+    if os.path.exists(path):
+        return path
+    frames = bytearray()
+    for hz, secs, loud in SOUNDS[sound]:
+        for i in range(int(secs * RATE)):
+            t = i / RATE
+            v = 0 if hz == 0 else math.sin(2 * math.pi * hz * t) * min(1.0, t / 0.008) * math.exp(-3.2 * t / secs) * loud
+            s = int(v * 0.7 * 32767)
+            frames += struct.pack('<hh', s, s)
+    with wave.open(path + '.part', 'wb') as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(bytes(frames))
+    os.replace(path + '.part', path)
+    return path
+
+
+def audio_device():
+    """The HDMI port the monitor is on (vc4hdmi0 is HDMI-A-1), unless KYLE_AUDIO_DEVICE says."""
+    if os.environ.get('KYLE_AUDIO_DEVICE'):
+        return os.environ['KYLE_AUDIO_DEVICE']
+    def connected(port):
+        try:
+            with open(f'/sys/class/drm/card0-HDMI-A-{port}/status') as f:
+                return f.read().strip() == 'connected'
+        except OSError:
+            return False
+    return 'hdmi:CARD=vc4hdmi1,DEV=0' if connected(2) and not connected(1) else 'hdmi:CARD=vc4hdmi0,DEV=0'
+
+
+PLAY_LOCK = threading.Lock()  # one sound at a time on the HDMI device (review C19: two at once, "device busy")
+
+
+def play(sound):
+    if not PLAY_LOCK.acquire(timeout=10):
+        log('chime.play:', sound, 'skipped: another sound is still playing')
+        return
+    try:
+        r = subprocess.run(['aplay', '-q', '-D', audio_device(), sound_file(sound)], capture_output=True, timeout=10)
+        log('chime.play:', sound, 'played' if r.returncode == 0 else f'aplay failed: {r.stderr.decode().strip()}')
+    except Exception as e:
+        log('chime.play:', sound, 'failed:', e)
+    finally:
+        PLAY_LOCK.release()
+
+
+# ---- screen power: brightness over DDC/CI, when the monitor answers
+
+def ddc(*args):
+    try:
+        r = subprocess.run(['ddcutil', *args], capture_output=True, text=True, timeout=15)
+        return r.stdout if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def dim():
+    if not os.path.exists(BRIGHTNESS_FILE):
+        out = ddc('getvcp', '10', '--brief')  # "VCP 10 C 50 100", after any warnings it prints first
+        line = next((l for l in (out or '').splitlines() if l.startswith('VCP 10 C ')), '')
+        parts = line.split()
+        if len(parts) < 4 or not parts[3].isdigit():
+            log('screen.sleep: no DDC/CI from the monitor; the cover only')
+            return
+        os.makedirs(os.path.dirname(BRIGHTNESS_FILE), exist_ok=True)
+        with open(BRIGHTNESS_FILE, 'w') as f:
+            f.write(parts[3])
+    ok = ddc('setvcp', '10', '0') is not None
+    log('screen.sleep: brightness 0' if ok else 'screen.sleep: setting the brightness failed; the cover only')
+
+
+def undim():
+    try:
+        with open(BRIGHTNESS_FILE) as f:
+            level = f.read().strip()
+    except OSError:
+        return
+    if level.isdigit() and ddc('setvcp', '10', level) is not None:
+        log('screen.wake: brightness', level)
+        os.remove(BRIGHTNESS_FILE)
+    else:
+        log('screen.wake: putting the brightness back failed; trying again at the next wake')
+
+
+def saved_level():
+    """The monitor's own brightness, saved the first time we change it, so wake (or full) puts it back. None: no DDC/CI."""
+    try:
+        with open(BRIGHTNESS_FILE) as f:
+            v = f.read().strip()
+        if v.isdigit():
+            return int(v)
+    except OSError:
+        pass
+    out = ddc('getvcp', '10', '--brief')
+    line = next((l for l in (out or '').splitlines() if l.startswith('VCP 10 C ')), '')
+    parts = line.split()
+    if len(parts) < 4 or not parts[3].isdigit():
+        return None
+    os.makedirs(os.path.dirname(BRIGHTNESS_FILE), exist_ok=True)
+    with open(BRIGHTNESS_FILE, 'w') as f:
+        f.write(parts[3])
+    return int(parts[3])
+
+
+def set_brightness(level):
+    """A schedule's brightness (display.schedule, 0-100 of the monitor's own level), or None for full. True when DDC did it."""
+    if level is None:
+        if os.path.exists(BRIGHTNESS_FILE):
+            undim()
+        return True
+    base = saved_level()
+    if base is None:
+        log('screen.brightness: no DDC/CI from the monitor; the page dims instead')
+        return False
+    target = max(0, min(base, round(base * level / 100)))
+    ok = ddc('setvcp', '10', str(target)) is not None
+    log('screen.brightness:', level, '->', target if ok else 'failed')
+    return ok
+
+
+class Power:
+    """Asleep or not, across the pages the helper connects to."""
+
+    def __init__(self):
+        self.asleep = False
+        self.lock = threading.Lock()  # one DDC change at a time, in order
+
+    def sleep(self, page):
+        self.asleep = True
+        page.cover(True)
+        with self.lock:
+            if self.asleep:
+                dim()
+
+    def wake(self, page):
+        self.asleep = False
+        page.cover(False)
+        with self.lock:
+            if not self.asleep:
+                undim()
+
+    def brightness(self, level):
+        with self.lock:
+            if self.asleep:
+                return True  # off hours win; the page sends its brightness again after wake
+            return set_brightness(level)
+
+
+power = Power()
+
+
+class WS:
+    """Just enough of a WebSocket client for CDP: text frames, masked as a client must."""
+
+    def __init__(self, url):
+        host, rest = url.split('://', 1)[1].split('/', 1)
+        h, p = host.split(':')
+        self.s = socket.create_connection((h, int(p)), timeout=30)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.s.sendall(f'GET /{rest} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                       f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n'.encode())
+        head = b''
+        while b'\r\n\r\n' not in head:
+            c = self.s.recv(1)
+            if not c:
+                raise ConnectionError('closed during handshake')
+            head += c
+        if b' 101 ' not in head.split(b'\r\n')[0]:
+            raise ConnectionError(head.split(b'\r\n')[0].decode())
+        self.lock = threading.Lock()
+
+    def send(self, obj):
+        data = json.dumps(obj).encode()
+        n = len(data)
+        hdr = bytes([0x81])
+        hdr += bytes([0x80 | n]) if n < 126 else (bytes([0x80 | 126]) + struct.pack('>H', n) if n < 65536 else bytes([0x80 | 127]) + struct.pack('>Q', n))
+        mask = os.urandom(4)
+        with self.lock:
+            self.s.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def _exact(self, n):
+        out = b''
+        while len(out) < n:
+            c = self.s.recv(n - len(out))
+            if not c:
+                raise ConnectionError('closed')
+            out += c
+        return out
+
+    def recv(self):
+        msg = b''
+        while True:
+            b0, b1 = self._exact(2)
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack('>H', self._exact(2))[0]
+            elif n == 127:
+                n = struct.unpack('>Q', self._exact(8))[0]
+            data = self._exact(n)
+            op = b0 & 0x0F
+            if op == 8:
+                raise ConnectionError('closed by Chromium')
+            if op in (9, 10):
+                continue
+            msg += data
+            if b0 & 0x80:
+                return json.loads(msg)
+
+
+class Page:
+    def __init__(self, ws_url):
+        self.ws = WS(ws_url)
+        self.cover_script = None
+        self.next = 0
+        self.waiting = {}
+        self.cv = threading.Condition()
+        self.contexts = {}  # execution context id: (frame id, is the frame's main world, its origin)
+        self.main_frame = None
+        self.url = None  # the address of the document in the tab's main frame now
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        try:
+            while True:
+                m = self.ws.recv()
+                if 'id' in m:
+                    with self.cv:
+                        self.waiting[m['id']] = m
+                        self.cv.notify_all()
+                elif m.get('method') == 'Runtime.executionContextCreated':
+                    c = m['params']['context']
+                    aux = c.get('auxData') or {}
+                    self.contexts[c['id']] = (aux.get('frameId'), aux.get('isDefault') is True, c.get('origin'))
+                elif m.get('method') == 'Runtime.executionContextsCleared':
+                    self.contexts.clear()
+                elif m.get('method') == 'Page.frameNavigated':
+                    f = m['params'].get('frame') or {}
+                    if not f.get('parentId'):  # the tab's own document moved: what it is decides what it may ask
+                        self.main_frame, self.url = f.get('id') or self.main_frame, f.get('url')
+                elif m.get('method') == 'Runtime.bindingCalled' and m['params'].get('name') == 'kylePiSend':
+                    # Only the screen page's own frame may use the bridge, never an app's frame inside it.
+                    ctx = self.contexts.get(m['params'].get('executionContextId'))
+                    if not ctx or not ctx[1] or ctx[0] != self.main_frame:
+                        log('Refused a bridge call from a frame that isn\'t the screen page')
+                        continue
+                    # And only our own pages: the Kyle screen page, or the Pi's Wi-Fi file (Wi-Fi calls only).
+                    # Whatever else ends up in the tab (a link followed, an address typed with a keyboard) gets nothing.
+                    kind = page_kind(self.url, ctx[2])
+                    if not kind:
+                        log('Refused a bridge call from a page that isn\'t the Kyle screen:', str(origin_of(self.url) or self.url)[:80])
+                        continue
+                    threading.Thread(target=self.command, args=(m['params']['payload'], kind), daemon=True).start()
+        except Exception as e:
+            log('CDP connection ended:', e)
+            with self.cv:
+                self.dead = True
+                self.cv.notify_all()
+
+    dead = False
+
+    def call(self, method, params=None, timeout=10):
+        with self.cv:
+            self.next += 1
+            i = self.next
+        self.ws.send({'id': i, 'method': method, 'params': params or {}})
+        end = time.time() + timeout
+        with self.cv:
+            while i not in self.waiting and not self.dead:
+                left = end - time.time()
+                if left <= 0:
+                    return None
+                self.cv.wait(left)
+            return self.waiting.pop(i, None)
+
+    def setup(self):
+        self.call('Runtime.enable')
+        self.call('Page.enable')  # without it, the scripts below never run on a reloaded page
+        tree = self.call('Page.getFrameTree')
+        frame = (tree or {}).get('result', {}).get('frameTree', {}).get('frame', {})
+        self.main_frame, self.url = frame.get('id'), self.url or frame.get('url')
+        self.call('Runtime.addBinding', {'name': 'kylePiSend'})
+        self.call('Page.addScriptToEvaluateOnNewDocument', {'source': BRIDGE})
+        self.call('Runtime.evaluate', {'expression': BRIDGE})
+        # Asleep: cover this page too. Awake: clear a cover an earlier run of the helper left.
+        self.cover(power.asleep)
+
+    def cover(self, on):
+        """The sleep cover, on this document and any it reloads into."""
+        if on:
+            if self.cover_script is None:
+                r = self.call('Page.addScriptToEvaluateOnNewDocument', {'source': COVER})
+                self.cover_script = r and r.get('result', {}).get('identifier')
+            self.call('Runtime.evaluate', {'expression': COVER})
+        else:
+            if self.cover_script is not None:
+                self.call('Page.removeScriptToEvaluateOnNewDocument', {'identifier': self.cover_script})
+                self.cover_script = None
+            self.call('Runtime.evaluate', {'expression': UNCOVER})
+
+    def reply(self, rid, r):
+        self.call('Runtime.evaluate', {'expression': f'window.__kylePiReply({json.dumps(rid)}, {json.dumps(r)})'})
+
+    def command(self, payload, kind='screen'):
+        try:
+            p = json.loads(payload)
+            c = json.loads(p['command'])
+        except Exception:
+            return
+        name = f"{c.get('module')}.{c.get('action')}"
+        if kind != 'screen' and c.get('module') != 'wifi':
+            # The Wi-Fi page joins networks and goes back to the screen. Nothing else is its to ask.
+            log('Refused', name, 'from the Wi-Fi page')
+            self.reply(p['id'], {'status': 'failed', 'code': 'not_allowed', 'error': f'Only the Kyle screen page can ask for {name}.'})
+            return
+        if name == 'live.look' and (c.get('args') or {}).get('source') == 'camera':
+            self.reply(p['id'], self.camera_look(c['id']))
+        elif name == 'live.look':
+            self.reply(p['id'], self.look(c['id']))
+        elif name in ('live.publish', 'live.unpublish', 'live.extend'):
+            # Live routes (0.10): this Pi sends its camera or a stream; {status, value} or {status, error, code}.
+            try:
+                self.reply(p['id'], {'status': 'done', 'value': publisher.run(c.get('action'), c.get('args') or {})})
+            except AppError as e:
+                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+            except Exception as e:
+                log(name, 'failed:', e)
+                self.reply(p['id'], {'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
+        elif c.get('module') == 'status':
+            # The status view (0.18): status.view from the owner's AI; status.dismiss from a tap on the view itself.
+            a = c.get('args') or {}
+            try:
+                if c.get('action') == 'view':
+                    v = status_view.set_mode(a.get('module'), a.get('mode'), a.get('app'))
+                elif c.get('action') == 'dismiss':
+                    v = status_view.dismiss(a.get('module'), a.get('job'))
+                else:
+                    raise AppError('unknown', f'There\'s no {name}.')
+                self.reply(p['id'], {'status': 'done', 'result': v})
+            except AppError as e:
+                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+        elif c.get('module') in modules.names():
+            # A device module's tool (0.17): the answer is the ack's result, which the AI gets from device_action.
+            try:
+                self.reply(p['id'], {'status': 'done', 'result': modules.run(c['module'], c.get('action'), c.get('args') or {},
+                                                                              fetch=fetch_file)})
+            except device_module.ToolError as e:
+                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+            except Exception as e:
+                log(name, 'failed:', e)
+                self.reply(p['id'], {'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
+        elif c.get('module') in FEED_MODULES:
+            # The page's mic, camera and sense calls (in a live session): {status, value} or {status, error, code}.
+            try:
+                self.reply(p['id'], {'status': 'done', 'value': FEED_MODULES[c['module']].run(c.get('action'), c.get('args') or {})})
+            except AppError as e:
+                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+            except Exception as e:
+                log(name, 'failed:', e)
+                self.reply(p['id'], {'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
+        elif name == 'chime.play':
+            sound = (c.get('args') or {}).get('sound') or 'chime'
+            if sound not in SOUNDS:
+                self.reply(p['id'], {'status': 'failed', 'error': f'This Pi has no sound "{sound}".'})
+                return
+            self.reply(p['id'], {'status': 'done'})  # as the Android app: the ack, then the sound
+            play(sound)
+        elif name == 'screen.sleep':
+            self.reply(p['id'], {'status': 'done'})
+            power.sleep(self)
+        elif name == 'screen.wake':
+            self.reply(p['id'], {'status': 'done'})
+            power.wake(self)
+        elif name == 'screen.brightness':
+            # The page's schedule brightness (0.14): {level: 0-100} or {level: null} for full. failed/no_ddc: the page dims with a cover.
+            level = (c.get('args') or {}).get('level')
+            if level is not None and (not isinstance(level, int) or isinstance(level, bool) or not 0 <= level <= 100):
+                self.reply(p['id'], {'status': 'failed', 'code': 'bad_args', 'error': 'level is 0-100, or null for full.'})
+                return
+            if power.brightness(level):
+                self.reply(p['id'], {'status': 'done', 'value': {'ddc': True}})
+            else:
+                self.reply(p['id'], {'status': 'failed', 'code': 'no_ddc', 'error': 'This monitor has no DDC/CI brightness.'})
+        elif name == 'clock.zone':
+            r = set_zone((c.get('args') or {}).get('zone'))
+            self.reply(p['id'], r)
+            if r.get('changed'):
+                threading.Thread(target=self.zone_check, args=(r['zone'],), daemon=True).start()
+        elif c.get('module') == 'app':
+            # The page's app host (SPEC §4): the answer is {status, value} or {status, error, code}.
+            try:
+                self.reply(p['id'], {'status': 'done', 'value': apps.run(c.get('action'), c.get('args') or {})})
+            except AppError as e:
+                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+            except Exception as e:
+                log('app.' + str(c.get('action')), 'failed:', e)
+                self.reply(p['id'], {'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
+        elif name == 'client.update':
+            # kyle-update (root) restarts this service and the kiosk; device modules are their own services and keep
+            # running (a print goes on). It logs to the journal.
+            try:
+                root('update.start', timeout=30)
+                log('client.update: kyle-update started')
+                self.reply(p['id'], {'status': 'done'})
+            except AppError as e:
+                self.reply(p['id'], {'status': 'failed', 'error': str(e)})
+        elif c.get('module') == 'wifi':
+            # Wi-Fi (0.13): the menu's Settings › Wi-Fi, and the page the Pi shows when it can't reach Kyle. Local only:
+            # Kyle never sees a network or a password. open and done move this tab between the screen and the Wi-Fi page.
+            act = c.get('action')
+            try:
+                if act == 'open':
+                    self.reply(p['id'], {'status': 'done'})
+                    self.go(wifi_page_url())
+                elif act == 'done':
+                    self.reply(p['id'], {'status': 'done'})
+                    self.go(SCREEN_URL)
+                else:
+                    self.reply(p['id'], {'status': 'done', 'value': wifi.run(act, c.get('args') or {})})
+            except AppError as e:
+                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+            except Exception as e:
+                log(name, 'failed:', e)
+                self.reply(p['id'], {'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
+        elif name in ('client.restart', 'client.reset'):
+            # Restart and reset (0.12.2): from the screen's menu (⋯ › Settings) or the owner's AI. The ack first, then
+            # a moment for it to reach Kyle, then the reboot. A reset forgets this screen first: Kyle has already
+            # unpaired it, and the Pi comes back with a new code.
+            self.reply(p['id'], {'status': 'done'})
+            threading.Thread(target=restart_pi, args=(name == 'client.reset',), daemon=True).start()
+        else:
+            self.reply(p['id'], {'status': 'failed', 'error': f'This Pi has no {name}.'})
+
+    def go(self, url):
+        """Move the tab between the screen and the Wi-Fi page with no history: a Back key mustn't land on a stale page."""
+        self.call('Page.navigate', {'url': url})
+        time.sleep(1)
+        self.call('Page.resetNavigationHistory')
+
+    def zone_check(self, zone):
+        # Chromium follows /etc/localtime as it changes; where it doesn't, a restart picks the zone up.
+        time.sleep(3)
+        r = self.call('Runtime.evaluate', {'expression': 'Intl.DateTimeFormat().resolvedOptions().timeZone', 'returnByValue': True})
+        seen = r and r.get('result', {}).get('result', {}).get('value')
+        if seen and seen != zone:
+            restart_kiosk(f'the page still tells time in {seen}, not {zone}')
+
+    def look(self, command_id):
+        shot = self.call('Page.captureScreenshot', {'format': 'jpeg', 'quality': 80}, timeout=15)
+        data = shot and shot.get('result', {}).get('data')
+        if not data:
+            return {'status': 'failed', 'error': "The Pi couldn't take the screenshot."}
+        return self.upload(command_id, data, 'live.look: screenshot')
+
+    def camera_look(self, command_id):
+        """live.look source "camera": a still from the camera (wherever it points), only while the camera is on in a session."""
+        try:
+            jpeg = camera.still()
+        except AppError as e:
+            return {'status': 'failed', 'error': str(e)}
+        return self.upload(command_id, base64.b64encode(jpeg).decode(), 'live.look: camera still')
+
+    def upload(self, command_id, data, what):
+        cookies = self.call('Network.getCookies', {'urls': [SERVER + '/screen']})
+        secret = next((k['value'] for k in (cookies or {}).get('result', {}).get('cookies', []) if k['name'] == COOKIE), None)
+        if not secret:
+            return {'status': 'failed', 'error': "The Pi doesn't have this screen's cookie."}
+        req = urllib.request.Request(SERVER + '/screen/capture', method='POST',
+                                     data=json.dumps({'v': 1, 'command': command_id, 'image': data}).encode(),
+                                     headers={'Content-Type': 'application/json', 'Cookie': f'{COOKIE}={secret}'})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                status = r.status
+        except urllib.error.HTTPError as e:
+            status = e.code
+        except Exception as e:
+            return {'status': 'failed', 'error': f'Sending the picture failed: {e}'}
+        log(what, len(data) * 3 // 4 // 1024, 'KB, HTTP', status)
+        return {'status': 'done'} if status == 200 else {'status': 'failed', 'error': f'Sending the picture failed: HTTP {status}.'}
+
+
+# ---- screen apps, layer 2 (kyle-display/apps/SPEC.md): the Player's native half for the /screen page's
+# app host. The page asks over KyleNative (module "app"); the app's own frame can't reach KyleNative at all.
+#
+# - source: the local proxy (SPEC §5). Keys come from Kyle (/screen/keys, by the screen's cookie) into a
+#   file only root reads. The proxy uses the key's pinned hosts and auth, never the app's; it caches GETs on
+#   disk (an old answer is served when the network is down), rate-limits per app and source, follows no
+#   redirects and never logs a key.
+# - store: per-app JSON on disk, with the manifest's quota.
+# - tts: Piper when its voice is installed, else espeak-ng, played on the monitor's HDMI port.
+# - input: an HDMI-CEC remote (the TV's own), read from the kernel's CEC input device and typed into the
+#   page as keys. USB keyboards and air mice already reach Chromium.
+
+import hashlib, re, urllib.parse, urllib.error, fcntl, glob, shutil
+
+STATE = os.environ.get('KYLE_PI_STATE', '/var/lib/kyle-pi/screen')  # 0.15: kyle-helper's own; each device module has its own
+KEYS_FILE = os.path.join(STATE, 'keys.json')
+STORE_DIR = os.path.join(STATE, 'store')
+CACHE_DIR = os.path.join(STATE, 'cache')
+PIPER = os.environ.get('KYLE_PIPER', '/usr/local/share/kyle-pi/piper')
+APP_ID = re.compile(r'^[a-z][a-z0-9-]{1,39}$')
+SOURCE_NAME = re.compile(r'^[a-z][a-z0-9_-]{0,39}$')
+HOST = re.compile(r'^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$')
+MAX_BODY = 2 * 1024 * 1024
+RATE_UNITS = {'second': 1, 'minute': 60, 'hour': 3600, 'day': 86400}
+CACHE_FILES, CACHE_BYTES = 200, 20 * 1024 * 1024  # per app (review C10)
+KEYLESS_MAX = (60, 60)  # a keyless source: at most 60 calls a minute, whatever its manifest says
+KEYS_EVERY = 3600  # refresh the key file at least hourly; also when the app changes or a key is missing
+
+
+class AppError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def private_write(path, data):
+    """Write a file only root can read, replacing it whole."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + '.part'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(data)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def parse_rate(rate):
+    m = re.match(r'^(\d{1,6})/(second|minute|hour|day)$', str(rate or '60/hour'))
+    return (int(m.group(1)), RATE_UNITS[m.group(2)]) if m else (60, 3600)
+
+
+class Keys:
+    """The owner's keys for the app this screen runs, as Kyle gave them (pinned hosts and auth)."""
+
+    def __init__(self, fetch):
+        self.fetch = fetch  # () -> {'applet', 'keys'} from /screen/keys, or None
+        self.lock = threading.Lock()
+        self.data, self.at = self._load(), 0.0
+
+    def _load(self):
+        try:
+            with open(KEYS_FILE) as f:
+                return json.load(f)
+        except Exception:
+            return {'applet': None, 'keys': {}}
+
+    def refresh(self, force=False):
+        with self.lock:
+            if not force and time.time() - self.at < 60:
+                return False
+            self.at = time.time()
+            got = self.fetch()
+            if got is None:
+                return False  # offline or refused: keep the file we have
+            self.data = {'applet': got.get('applet'), 'keys': got.get('keys') or {}, 'fetched': int(time.time())}
+            private_write(KEYS_FILE, json.dumps(self.data))
+            log('keys: refreshed,', len(self.data['keys']), 'source(s)')
+            return True
+
+    def get(self, name):
+        k = (self.data.get('keys') or {}).get(name)
+        if k is None:
+            # Missing: fetch (at most once a minute), then look again either way, since a refresh
+            # running at the same time (the page's app.keys when the app starts) may have just brought it.
+            self.refresh()
+            k = (self.data.get('keys') or {}).get(name)
+        return k
+
+    def stale(self):
+        return time.time() - self.at > KEYS_EVERY
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+class Proxy:
+    """SPEC §5: check, build, cache, rate-limit, add the key, fetch, log without the key."""
+
+    def __init__(self, keys, opener=None, clock=time.time, public=None):
+        self.keys = keys
+        self.public = public or (lambda host: public_host(host))
+        self.open = (opener or OPENER).open
+        self.clock = clock
+        self.hits = {}  # (app, source): [times]
+        self.lock = threading.Lock()
+
+    def definition(self, args, app=None):
+        """The source's definition: the pinned one from Kyle for a keyed source, the manifest's for one with no key.
+
+        A key signs only the calls of the owner's apps that declare its source (Kyle's 'apps', review S1), and never
+        a guest's app on a leased screen (the page marks it and gives it an id of its own)."""
+        name, declared = args.get('source'), args.get('declared')
+        if not isinstance(name, str) or not SOURCE_NAME.match(name):
+            raise AppError('bad_args', 'source is a source name.')
+        if not isinstance(declared, dict):
+            raise AppError('not_declared', f'The app doesn\'t declare the source "{name}".')
+        if declared.get('auth') is None:
+            hosts = [h for h in declared.get('hosts') or [] if isinstance(h, str) and HOST.match(h)]
+            # A keyless source's rate is the app's own say, capped here (review C10).
+            n, per = parse_rate(declared.get('rate', '60/hour'))
+            rate = declared.get('rate', '60/hour') if n / per <= KEYLESS_MAX[0] / KEYLESS_MAX[1] else f'{KEYLESS_MAX[0]}/minute'
+            return {'hosts': hosts, 'auth': None, 'key': None, 'ttl': declared.get('ttl', 300),
+                    'rate': rate, 'methods': declared.get('methods') or ['GET']}
+        if args.get('guest'):
+            raise AppError('unavailable', f'"{name}" needs a key, and this screen\'s keys are its owner\'s: a guest\'s app gets none.')
+        k = self.keys.get(name)
+        if not k or not k.get('key'):
+            raise AppError('unavailable', f'There\'s no key for "{name}" on this screen yet. The owner adds it in Kyle.')
+        apps = k.get('apps')
+        if isinstance(apps, list) and app not in apps:  # a key from a Kyle before 19 Dec has no list: as before
+            raise AppError('unavailable', f'The key for "{name}" on this screen is for another app.')
+        return k
+
+    def build(self, d, args):
+        method = str(args.get('method') or 'GET').upper()
+        if method not in [m.upper() for m in d.get('methods') or ['GET']]:
+            raise AppError('method_not_allowed', f'{method} isn\'t allowed for this source.')
+        hosts = d.get('hosts') or []
+        host = args.get('host') or (hosts[0] if hosts else None)
+        if host not in hosts:
+            raise AppError('host_not_allowed', f'{host} isn\'t one of this source\'s hosts.')
+        path = args.get('path') or '/'
+        if not isinstance(path, str) or not path.startswith('/') or path.startswith('//') or any(c in path for c in '\\@#?\r\n\t ') or len(path) > 2000:
+            raise AppError('bad_args', 'path is an absolute path, with the query in query.')
+        q = args.get('query') or {}
+        if not isinstance(q, dict) or len(q) > 50:
+            raise AppError('bad_args', 'query is an object of names and values.')
+        pairs = []
+        for k, v in sorted(q.items()):
+            if not isinstance(k, str) or not isinstance(v, (str, int, float, bool)):
+                raise AppError('bad_args', 'query values are strings or numbers.')
+            pairs.append((k, str(v).lower() if isinstance(v, bool) else str(v)))
+        auth = d.get('auth')
+        if auth and auth.get('in') == 'query' and any(k == auth.get('name') for k, _ in pairs):
+            raise AppError('bad_args', f'The app can\'t set {auth.get("name")}: the proxy adds the key.')
+        public = f'https://{host}{path}' + ('?' + urllib.parse.urlencode(pairs) if pairs else '')
+        if urllib.parse.urlsplit(public).hostname != host:
+            raise AppError('host_not_allowed', 'That path would leave the source\'s host.')
+        headers = {'Accept': 'application/json, text/plain;q=0.9, */*;q=0.5', 'User-Agent': 'KylePi-proxy/1'}
+        url = public
+        if auth and d.get('key'):
+            value = (auth.get('prefix') or '') + d['key']
+            if auth.get('in') == 'header':
+                headers[auth['name']] = value
+            else:
+                url = public + ('&' if pairs else '?') + urllib.parse.urlencode([(auth['name'], value)])
+        body = None
+        if method == 'POST':
+            body = json.dumps(args.get('body')).encode()
+            if len(body) > 256 * 1024:
+                raise AppError('bad_args', 'The body is over 256 KB.')
+            headers['Content-Type'] = 'application/json'
+        return method, public, url, headers, body
+
+    def limit(self, app, source, rate):
+        n, per = parse_rate(rate)
+        now = self.clock()
+        with self.lock:
+            times = [t for t in self.hits.get((app, source), []) if now - t < per]
+            if len(times) >= n:
+                self.hits[(app, source)] = times
+                raise AppError('rate_limited', f'Over {rate} for {source}. Try again later.')
+            times.append(now)
+            self.hits[(app, source)] = times
+
+    def prune(self, folder):
+        """An app's cache stays under CACHE_FILES files and CACHE_BYTES, oldest out (review C10)."""
+        try:
+            files = [(e.stat().st_mtime, e.stat().st_size, e.path) for e in os.scandir(folder) if e.is_file()]
+        except OSError:
+            return
+        files.sort(reverse=True)
+        total = 0
+        for i, (_, size, path) in enumerate(files):
+            total += size
+            if i >= CACHE_FILES or total > CACHE_BYTES:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+    def cache_path(self, app, public):
+        return os.path.join(CACHE_DIR, app, hashlib.sha256(public.encode()).hexdigest()[:32] + '.json')
+
+    def cached(self, path):
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except Exception:
+            return None
+
+    def request(self, app, args):
+        if not isinstance(app, str) or not APP_ID.match(app):
+            raise AppError('bad_args', 'No app.')
+        d = self.definition(args, app)
+        method, public, url, headers, body = self.build(d, args)
+        # Only hosts on the public internet (review C10): a name that resolves to this Pi or the LAN is refused.
+        if not self.public(urllib.parse.urlsplit(public).hostname):
+            raise AppError('host_not_allowed', 'That host isn\'t on the public internet.')
+        cpath = self.cache_path(app, public)
+        hit = self.cached(cpath) if method == 'GET' else None
+        ttl = int(d.get('ttl') or 300)
+        if hit and self.clock() - hit['at'] < ttl:
+            return {**hit['r'], 'cached': True}
+        self.limit(app, args['source'], d.get('rate'))
+        try:
+            with self.open(urllib.request.Request(url, data=body, headers=headers, method=method), timeout=15) as r:
+                status, ctype, raw = r.status, r.headers.get('Content-Type', ''), r.read(MAX_BODY + 1)
+        except urllib.error.HTTPError as e:
+            status, ctype, raw = e.code, e.headers.get('Content-Type', '') if e.headers else '', (e.read(MAX_BODY + 1) if e.fp else b'')
+        except Exception as e:
+            if hit:  # offline: the last answer, marked
+                log('source:', app, args['source'], method, public, '-> offline, served the cache')
+                return {**hit['r'], 'cached': True, 'stale': True}
+            log('source:', app, args['source'], method, public, '-> failed:', type(e).__name__)
+            raise AppError('failed', f'The request failed: {type(e).__name__}.')
+        if len(raw) > MAX_BODY:
+            raise AppError('failed', 'The answer is over 2 MB.')
+        text = raw.decode('utf-8', 'replace')
+        data = text
+        if 'json' in ctype:
+            try:
+                data = json.loads(text)
+            except ValueError:
+                pass
+        r = {'ok': 200 <= status < 300, 'status': status, 'data': data}
+        if method == 'GET' and r['ok']:
+            try:
+                private_write(cpath, json.dumps({'at': self.clock(), 'r': r}))
+                self.prune(os.path.dirname(cpath))
+            except OSError:
+                pass
+        if status in (401, 403) and d.get('key'):
+            threading.Thread(target=self.keys.refresh, daemon=True).start()  # at most once a minute
+        log('source:', app, args['source'], method, public, '->', status)  # the public URL: never the key
+        return {**r, 'cached': False}
+
+
+class Store:
+    """Per-app JSON on disk (SPEC §3 store)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+
+    def path(self, app):
+        if not isinstance(app, str) or not APP_ID.match(app):
+            raise AppError('bad_args', 'No app.')
+        return os.path.join(STORE_DIR, app + '.json')
+
+    def load(self, app):
+        try:
+            with open(self.path(app)) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def call(self, app, method, args, quota_kb):
+        with self.lock:
+            data = self.load(app)
+            key = args.get('key')
+            if method in ('get', 'set', 'delete') and (not isinstance(key, str) or not 0 < len(key) <= 200):
+                raise AppError('bad_args', 'key is a string of 1 to 200 characters.')
+            if method == 'get':
+                return data.get(key)
+            if method == 'keys':
+                return sorted(data)
+            if method in ('set', 'delete', 'clear'):
+                if method == 'set':
+                    data[key] = args.get('value')
+                elif method == 'delete':
+                    data.pop(key, None)
+                else:
+                    data = {}
+                out = json.dumps(data)
+                quota = max(1, min(int(quota_kb or 256), 1024)) * 1024
+                if len(out.encode()) > quota:
+                    raise AppError('quota', f'Over the store\'s {quota // 1024} KB.')
+                private_write(self.path(app), out)
+                return None
+            raise AppError('bad_args', f'store has no {method}.')
+
+
+class Speech:
+    """tts: Piper if its voice is installed, else espeak-ng. One at a time; stop() ends it."""
+
+    def __init__(self):
+        self.proc = None
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def engine():
+        voice = next(iter(sorted(glob.glob(os.path.join(PIPER, '*.onnx')))), None)
+        if voice and os.access(os.path.join(PIPER, 'piper'), os.X_OK):
+            return 'piper', voice
+        if shutil.which('espeak-ng'):
+            return 'espeak-ng', None
+        return None, None
+
+    def stop(self):
+        with self.lock:
+            p, self.proc = self.proc, None
+        if p and p.poll() is None:
+            os.killpg(p.pid, 15)
+
+    def speak(self, text, rate=None):
+        if not isinstance(text, str) or not text.strip():
+            raise AppError('bad_args', 'text is the words to say.')
+        text = text.strip()[:1000]
+        rate = rate if isinstance(rate, (int, float)) and 0.5 <= rate <= 2 else 1
+        name, voice = self.engine()
+        if not name:
+            raise AppError('unavailable', 'This Pi has no voice installed.')
+        self.stop()
+        dev = audio_device()
+        if name == 'piper':
+            cmd = f'{shlex_q(os.path.join(PIPER, "piper"))} --model {shlex_q(voice)} --length_scale {1 / rate:.2f} --output_raw 2>/dev/null | aplay -q -D {shlex_q(dev)} -r 22050 -f S16_LE -t raw -c 1'
+        else:
+            cmd = f'espeak-ng -s {int(175 * rate)} --stdout 2>/dev/null | aplay -q -D {shlex_q(dev)}'
+        p = subprocess.Popen(['/bin/sh', '-c', cmd], stdin=subprocess.PIPE, start_new_session=True)
+        with self.lock:
+            self.proc = p
+        try:
+            p.communicate(text.encode(), timeout=120)
+        except subprocess.TimeoutExpired:
+            self.stop()
+        log('tts:', name, len(text), 'characters')
+
+
+def shlex_q(s):
+    import shlex
+    return shlex.quote(s)
+
+
+# ---- the CEC remote: the kernel's CEC input device, grabbed and typed into the page
+
+EVIOCGRAB = 0x40044590
+CEC_KEYS = {  # Linux key code: (DOM key, code, Windows key code)
+    103: ('ArrowUp', 'ArrowUp', 38), 108: ('ArrowDown', 'ArrowDown', 40), 105: ('ArrowLeft', 'ArrowLeft', 37), 106: ('ArrowRight', 'ArrowRight', 39),
+    352: ('Enter', 'Enter', 13), 28: ('Enter', 'Enter', 13), 353: ('Enter', 'Enter', 13),
+    158: ('Escape', 'Escape', 27), 174: ('Escape', 'Escape', 27), 1: ('Escape', 'Escape', 27),
+    164: ('MediaPlayPause', 'MediaPlayPause', 179), 207: ('MediaPlayPause', 'MediaPlayPause', 179), 119: ('MediaPlayPause', 'MediaPlayPause', 179),
+    201: ('MediaPlayPause', 'MediaPlayPause', 179), 128: ('MediaStop', 'MediaStop', 178),
+    163: ('MediaTrackNext', 'MediaTrackNext', 176), 165: ('MediaTrackPrevious', 'MediaTrackPrevious', 177),
+    208: ('MediaTrackNext', 'MediaTrackNext', 176), 168: ('MediaTrackPrevious', 'MediaTrackPrevious', 177),
+    398: ('ColorF0Red', '', 0), 399: ('ColorF1Green', '', 0), 400: ('ColorF2Yellow', '', 0), 401: ('ColorF3Blue', '', 0),
+    **{c: (str((c - 1) % 10), f'Digit{(c - 1) % 10}', 48 + (c - 1) % 10) for c in range(2, 12)},
+}
+
+
+def cec_device():
+    for path in sorted(glob.glob('/sys/class/input/event*/device/name')):
+        try:
+            with open(path) as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        if re.search(r'cec|vc4-hdmi|hdmi', name, re.I):
+            return '/dev/input/' + path.split('/')[4], name
+    return None, None
+
+
+def cec_setup():
+    """Tell the TV we're a playback device, so its remote's keys come to us. Best effort."""
+    if not shutil.which('cec-ctl') or not glob.glob('/dev/cec*'):
+        return
+    for dev in sorted(glob.glob('/dev/cec*')):
+        r = subprocess.run(['cec-ctl', '-d', dev, '--playback', '--osd-name', 'Kyle'], capture_output=True, text=True, timeout=20)
+        log('cec:', dev, 'playback device "Kyle"' if r.returncode == 0 else 'setup failed: ' + (r.stderr.strip() or r.stdout.strip())[:120])
+
+
+def cec_keys(current_page):
+    """Read the CEC remote's keys and type them into the page (current_page() -> Page or None)."""
+    try:
+        cec_setup()
+    except Exception as e:
+        log('cec: setup failed:', e)
+    while True:
+        dev, name = cec_device()
+        if not dev:
+            time.sleep(60)
+            continue
+        try:
+            with open(dev, 'rb', buffering=0) as f:
+                try:
+                    fcntl.ioctl(f, EVIOCGRAB, 1)  # ours alone, so a key doesn't also reach Chromium untranslated
+                except OSError:
+                    pass
+                log('cec: reading', name, dev)
+                size = struct.calcsize('llHHi')
+                while True:
+                    ev = f.read(size)
+                    if len(ev) < size:
+                        break
+                    _, _, typ, code, value = struct.unpack('llHHi', ev)
+                    if typ != 1 or value not in (1, 2) or code not in CEC_KEYS:
+                        continue
+                    page = current_page()
+                    if page and not page.dead:
+                        key, kcode, vk = CEC_KEYS[code]
+                        for t in ('keyDown', 'keyUp'):
+                            page.call('Input.dispatchKeyEvent', {'type': t, 'key': key, 'code': kcode, 'windowsVirtualKeyCode': vk,
+                                                                 'nativeVirtualKeyCode': vk, 'autoRepeat': value == 2}, timeout=2)
+        except OSError as e:
+            log('cec: lost the device:', e)
+        time.sleep(5)
+
+
+def report():
+    """What this Pi's Player can do for apps (SPEC §7), for the page's Kyle-Report."""
+    caps = ['user', 'chime', 'input', 'store', 'source']
+    if Speech.engine()[0]:
+        caps.insert(1, 'tts')
+    inputs = ['keyboard'] + (['remote'] if cec_device()[0] or glob.glob('/dev/cec*') else [])
+    hw = hardware()
+    return {'layer': 2, 'capabilities': caps, 'inputs': inputs, 'hardware': {'speaker': True, 'camera': hw['camera'], 'mic': hw['mic']}, 'owner': {}}
+
+
+def screen_cookie(page):
+    cookies = page.call('Network.getCookies', {'urls': [SERVER + '/screen']})
+    return next((k['value'] for k in (cookies or {}).get('result', {}).get('cookies', []) if k['name'] == COOKIE), None)
+
+
+class Apps:
+    """The page's app calls (module "app"), with the state they share."""
+
+    def __init__(self):
+        self.page = None
+        self.keys = Keys(self.fetch_keys)
+        self.proxy = Proxy(self.keys)
+        self.store = Store()
+        self.speech = Speech()
+
+    def fetch_keys(self):
+        page = self.page
+        secret = page and not page.dead and screen_cookie(page)
+        if not secret:
+            return None
+        req = urllib.request.Request(SERVER + '/screen/keys', headers={'Cookie': f'{COOKIE}={secret}', 'Cache-Control': 'no-store'})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return json.load(r)
+        except Exception as e:
+            log('keys: fetch failed:', type(e).__name__)
+            return None
+
+    def run(self, action, a):
+        if action == 'report':
+            return report()
+        if action == 'keys':  # the page ran a new app: fetch its keys now
+            self.keys.refresh(force=True)
+            return None
+        if self.keys.stale():
+            threading.Thread(target=self.keys.refresh, daemon=True).start()
+        if action == 'source':
+            return self.proxy.request(a.get('app'), a)
+        if action == 'store':
+            return self.store.call(a.get('app'), a.get('method'), a.get('args') or {}, a.get('quota_kb'))
+        if action == 'tts':
+            if a.get('method') == 'stop':
+                self.speech.stop()
+                return None
+            if a.get('method') == 'speak':
+                self.speech.speak(a.get('text'), a.get('rate'))
+                return None
+            raise AppError('bad_args', f'tts has no {a.get("method")}.')
+        raise AppError('unavailable', f'This Pi has no app.{action}.')
+
+
+apps = Apps()
+
+
+# ---- feeds (0.9): the screen's mic, camera and readings in a live session, the same contract as Kyle Screens on a
+# Mac (kyle-display/LIVE_SESSIONS.md, "Mic" and "Camera and sense"). The page starts them with the session over
+# KyleNative (modules mic, camera, sense) and shows a button for each; the helper sends what they find to Kyle as
+# live input, as the screen (its cookie). Speech becomes text on the Pi and frames are looked at on the Pi
+# (kyle-pi-feeds, in its own venv): only text, levels and counts leave it, and a still when the agent asks for one.
+#
+# Testing without the hardware: KYLE_MIC_FILE=speech.wav and KYLE_CAMERA_FILE=photo.jpg stand in for them.
+
+FEEDS_PY = os.environ.get('KYLE_FEEDS_PYTHON', '/usr/local/share/kyle-pi/feeds/venv/bin/python3')
+FEEDS = os.environ.get('KYLE_FEEDS', '/usr/local/bin/kyle-pi-feeds')
+MIC_FILE = os.environ.get('KYLE_MIC_FILE') or None
+CAMERA_FILE = os.environ.get('KYLE_CAMERA_FILE') or None
+
+
+def mic_device(asound='/proc/asound'):
+    """The ALSA capture device to listen with: KYLE_MIC_DEVICE, else the first USB card that records (a webcam's
+    mic, a USB mic), else any card that records. None when there's none."""
+    if os.environ.get('KYLE_MIC_DEVICE'):
+        return os.environ['KYLE_MIC_DEVICE']
+    found = []
+    for card in sorted(glob.glob(os.path.join(asound, 'card[0-9]*'))):
+        n = card.rsplit('card', 1)[1]
+        pcm = sorted(glob.glob(os.path.join(card, 'pcm[0-9]*c')))
+        if pcm:
+            dev = os.path.basename(pcm[0])[3:-1]
+            found.append((not os.path.exists(os.path.join(card, 'usbid')), f'plughw:{n},{dev}'))
+    return min(found)[1] if found else None
+
+
+def camera_device(sysfs='/sys/class/video4linux'):
+    """The camera: KYLE_CAMERA_DEVICE, else the first USB video node that captures (index 0; a UVC webcam's second
+    node is metadata). The Pi's own codec nodes (/dev/video10 and up) aren't on USB, so they're never picked."""
+    if os.environ.get('KYLE_CAMERA_DEVICE'):
+        return os.environ['KYLE_CAMERA_DEVICE']
+    for node in sorted(glob.glob(os.path.join(sysfs, 'video[0-9]*')), key=lambda p: int(re.sub(r'\D', '', os.path.basename(p)))):
+        try:
+            real = os.path.realpath(node)
+            with open(os.path.join(node, 'index')) as f:
+                index = f.read().strip()
+        except OSError:
+            continue
+        if '/usb' in real and index == '0':
+            return '/dev/' + os.path.basename(node)
+    return None
+
+
+def hardware():
+    """What this Pi has now, for the report and the user agent (kyle-kiosk asks with --hardware)."""
+    return {'mic': bool(MIC_FILE or mic_device()), 'camera': bool(CAMERA_FILE or camera_device())}
+
+
+def feeds_installed():
+    return os.access(FEEDS_PY, os.X_OK) and os.path.exists(FEEDS)
+
+
+def post_input(input, timeout=15):
+    """Live input to Kyle as this screen. (taken, the session is over)."""
+    body = {'v': 1, 'type': 'live', 'name': 'input', 'input': input}
+    for attempt in range(3):
+        status, o = as_screen('/screen/action', body, timeout)
+        if 200 <= status < 300:
+            return True, (o or {}).get('session') is False
+        if status == 429:
+            time.sleep(2)
+        elif status:
+            log('feeds: input refused, HTTP', status)
+            return False, False
+        elif not (apps.page and not apps.page.dead):
+            return False, False
+        else:
+            time.sleep(1 + attempt)
+    return False, False
+
+
+def page_eval(expr):
+    """Tell the page something (window.__kyleMic and friends). Quietly nothing when there's no page."""
+    page = apps.page
+    if page and not page.dead:
+        page.ws.send({'id': 0, 'method': 'Runtime.evaluate', 'params': {'expression': expr}})
+
+
+class Sidecar:
+    """One kyle-pi-feeds process: its JSON lines to on_msg, its end (not one we asked for) to on_exit."""
+
+    def __init__(self, args, on_msg, on_exit):
+        self.on_msg, self.on_exit, self.stopping = on_msg, on_exit, False
+        self.p = subprocess.Popen([FEEDS_PY, FEEDS] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, bufsize=1)
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        last_error = None
+        for line in self.p.stdout:
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            if 'error' in m:
+                last_error = m
+            try:
+                self.on_msg(m)
+            except Exception as e:
+                log('feeds:', e)
+        self.p.wait()
+        tail = self.p.stderr.read()[-300:].strip()
+        for f in (self.p.stdout, self.p.stderr, self.p.stdin):
+            try:
+                f.close()
+            except Exception:
+                pass
+        if not self.stopping:
+            self.on_exit(last_error or {'error': f'It stopped ({tail or self.p.returncode}).', 'state': 'unavailable'})
+
+    def send(self, line):
+        try:
+            self.p.stdin.write(line + '\n')
+            self.p.stdin.flush()
+        except Exception:
+            pass
+
+    def stop(self):
+        self.stopping = True
+        try:
+            self.p.terminate()
+            self.p.wait(3)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+        except Exception:
+            pass
+
+
+class Mic:
+    """Module mic: start {session}, stop, mute, unmute, status. Each answers {state, error?}. Muting stops the
+    mic itself (the process ends), as on the Mac. Lines go up with their session, so listening for another
+    screen's session (live.listen) works the same."""
+
+    def __init__(self):
+        self.state, self.error, self.session = 'off', None, None
+        self.proc, self.gen = None, 0
+        self.lock = threading.RLock()
+        self.level, self.last_heard, self.started = 0.0, None, 0.0
+        self.levels = []  # for sense: the levels since its last reading
+        self.sending = threading.Lock()
+
+    def status(self):
+        return {'state': self.state, **({'error': self.error} if self.error else {})}
+
+    def run(self, action, a):
+        if action == 'start':
+            if not isinstance(a.get('session'), str) or not a['session']:
+                raise AppError('bad_args', 'mic.start needs the session.')
+            self.start(a['session'])
+        elif action == 'stop':
+            self.stop()
+        elif action == 'mute':
+            self.mute()
+        elif action == 'unmute':
+            self.unmute()
+        elif action != 'status':
+            raise AppError('unavailable', f'This Pi has no mic.{action}.')
+        return self.status()
+
+    def start(self, session):
+        with self.lock:
+            if self.session == session and self.state in ('listening', 'muted'):
+                return
+            self.close()
+            self.session = session
+            self.open()
+
+    def stop(self):
+        with self.lock:
+            if self.session is None and self.state == 'off':
+                return
+            self.session = None
+            self.close()
+            self.set('off')
+
+    def mute(self):
+        with self.lock:
+            if self.session and self.state == 'listening':
+                self.close()
+                self.set('muted')
+                log('mic: muted on the screen')
+
+    def unmute(self):
+        with self.lock:
+            if self.session and self.state in ('muted', 'unavailable'):
+                self.open()
+
+    def open(self):
+        self.gen += 1
+        g = self.gen
+        device = None if MIC_FILE else mic_device()
+        if not feeds_installed():
+            return self.fail('The speech engine isn\'t installed on this Pi yet.')
+        if not MIC_FILE and not device:
+            return self.fail('This Pi has no mic. Plug in a USB mic or webcam.')
+        args = ['mic', '--file', MIC_FILE] if MIC_FILE else ['mic', '--device', device]
+        self.error = None
+        self.proc = Sidecar(args, lambda m: self.msg(m, g), lambda m: self.ended(m, g))
+        # It's listening once the model has loaded ({"ready"}); a second or two on a Pi 4.
+        deadline = time.time() + 30
+        while self.gen == g and self.state not in ('listening', 'unavailable') and time.time() < deadline:
+            self.lock.release()
+            time.sleep(0.1)
+            self.lock.acquire()
+        if self.gen == g and self.state not in ('listening', 'unavailable'):
+            self.fail('The speech engine didn\'t start in 30 s.')
+
+    def close(self):
+        self.gen += 1
+        if self.proc:
+            self.proc.stop()
+            self.proc = None
+        self.level = 0.0
+        page_eval('window.__kyleMicLevel && window.__kyleMicLevel(0)')
+
+    def fail(self, message, state='unavailable'):
+        self.close()
+        self.error = message
+        log('mic:', message)
+        self.set(state, force=True)
+
+    def set(self, state, force=False):
+        if state not in ('denied', 'unavailable'):
+            self.error = None
+        if state == self.state and not force:
+            return
+        self.state = state
+        # Changes the mic makes by itself reach the page here; the page tells the agent.
+        page_eval(f'window.__kyleMic && window.__kyleMic({json.dumps(self.status())})')
+
+    def msg(self, m, g):
+        if g != self.gen:
+            return
+        if 'level' in m:
+            self.level = float(m['level'])
+            self.levels.append(self.level)
+            del self.levels[:-200]
+            page_eval(f'window.__kyleMicLevel && window.__kyleMicLevel({self.level})')
+        elif 'ready' in m:
+            self.started = time.time()
+            with self.lock:
+                if g == self.gen:
+                    self.set('listening')
+            log('mic: listening with', m['ready'], f'(from {os.path.basename(MIC_FILE)})' if MIC_FILE else '')
+        elif 'line' in m:
+            self.heard(m)
+        elif m.get('done'):
+            log('mic: the test file ended')
+        elif isinstance(m.get('log'), str):
+            log(m['log'][:200])
+
+    def ended(self, m, g):
+        with self.lock:
+            if g == self.gen and self.session:
+                self.fail(m.get('error') or 'The mic stopped.')
+
+    def heard(self, m):
+        s = self.session
+        if not s:
+            return
+        self.last_heard = time.time()
+        text = str(m['line'])[:2000]
+        # A line of the transcript stream (0.16, section 15), in order by seq.
+        self.seq = getattr(self, 'seq', 0) + 1
+        input = {'kind': 'stream', 'v': 1, 'id': os.urandom(12).hex(), 'stream': 'transcript', 't': iso_time(time.time()), 'seq': self.seq,
+                 'session': s, 'data': {'text': text, 'who': 'room', 'lang': 'en-US',
+                                        'start_ms': int((self.started + float(m.get('start', 0))) * 1000),
+                                        'end_ms': int((self.started + float(m.get('end', 0))) * 1000)}}
+
+        def send():
+            with self.sending:  # in order
+                ok, over = post_input(input)
+            if not ok:
+                log('mic: a line wasn\'t sent')
+            elif over and self.session == s:
+                log('mic: the session ended; stopped listening')
+                self.stop()
+        threading.Thread(target=send, daemon=True).start()
+
+
+class Camera:
+    """Module camera: start {session}, stop, mute (the person turned it off: the camera closes, its light goes out),
+    unmute, status. Each answers {state, error?}: on, off, denied or unavailable. Stills only in a session, for
+    live.look source "camera"; screen.look never uses it."""
+
+    def __init__(self):
+        self.state, self.error, self.session = 'stopped', None, None
+        self.proc, self.gen, self.room = None, 0, None
+        self.lock = threading.RLock()
+        self.still_cv = threading.Condition()
+        self.still_reply = None
+
+    def status(self):
+        s = 'off' if self.state == 'stopped' else self.state
+        return {'state': s, **({'error': self.error} if self.error else {})}
+
+    def run(self, action, a):
+        if action == 'start':
+            if not isinstance(a.get('session'), str) or not a['session']:
+                raise AppError('bad_args', 'camera.start needs the session.')
+            self.start(a['session'])
+        elif action == 'stop':
+            self.stop()
+        elif action == 'mute':
+            self.mute()
+        elif action == 'unmute':
+            self.unmute()
+        elif action != 'status':
+            raise AppError('unavailable', f'This Pi has no camera.{action}.')
+        return self.status()
+
+    def start(self, session):
+        with self.lock:
+            if self.session == session and self.state in ('on', 'off'):
+                return
+            self.close()
+            self.session, self.room = session, None
+            self.open()
+
+    def stop(self):
+        with self.lock:
+            if self.session is None and self.state == 'stopped':
+                return
+            self.session, self.room = None, None
+            self.close()
+            self.set('stopped')
+
+    def mute(self):
+        with self.lock:
+            if self.session and self.state == 'on':
+                self.close()
+                self.room = None
+                self.set('off')
+                log('camera: turned off on the screen')
+
+    def unmute(self):
+        with self.lock:
+            if self.session and self.state in ('off', 'unavailable'):
+                self.open()
+
+    def open(self):
+        self.gen += 1
+        g = self.gen
+        device = None if CAMERA_FILE else camera_device()
+        if not CAMERA_FILE and not device:
+            # No camera is no one's fault: the page shows nothing for "unavailable".
+            return self.fail('This Pi has no camera.', quiet=True)
+        if not feeds_installed():
+            return self.fail('The camera feed isn\'t installed on this Pi yet.')
+        args = ['camera', '--file', CAMERA_FILE] if CAMERA_FILE else ['camera', '--device', device]
+        self.error = None
+        self.proc = Sidecar(args, lambda m: self.msg(m, g), lambda m: self.ended(m, g))
+        deadline = time.time() + 15
+        while self.gen == g and self.state not in ('on', 'unavailable') and time.time() < deadline:
+            self.lock.release()
+            time.sleep(0.1)
+            self.lock.acquire()
+        if self.gen == g and self.state not in ('on', 'unavailable'):
+            self.fail('The camera didn\'t start in 15 s.')
+
+    def close(self):
+        self.gen += 1
+        if self.proc:
+            self.proc.stop()
+            self.proc = None
+
+    def fail(self, message, quiet=False):
+        self.close()
+        self.error = message
+        if not quiet:
+            log('camera:', message)
+        self.set('unavailable', force=True)
+
+    def set(self, state, force=False):
+        if state != 'unavailable':
+            self.error = None
+        if state == self.state and not force:
+            return
+        self.state = state
+        page_eval(f'window.__kyleCamera && window.__kyleCamera({json.dumps(self.status())})')
+
+    def msg(self, m, g):
+        if g != self.gen:
+            return
+        if 'ready' in m:
+            with self.lock:
+                if g == self.gen:
+                    self.set('on')
+            log('camera: on,', m['ready'])
+        elif 'room' in m:
+            self.room = m['room']
+        elif 'still' in m or 'still_error' in m:
+            with self.still_cv:
+                self.still_reply = m
+                self.still_cv.notify_all()
+
+    def ended(self, m, g):
+        with self.lock:
+            if g == self.gen and self.session:
+                self.fail(m.get('error') or 'The camera stopped.')
+
+    def still(self):
+        """A JPEG from the camera now (bytes), or raises AppError with why not."""
+        with self.lock:
+            if self.state != 'on' or not self.proc:
+                why = {'off': 'The camera is turned off on the screen.', 'unavailable': self.error or 'This Pi has no camera.'}
+                raise AppError('unavailable', why.get(self.state, 'This screen\'s camera isn\'t on.'))
+            proc = self.proc
+        path = os.path.join(STATE, f'still-{os.getpid()}.jpg')
+        with self.still_cv:
+            self.still_reply = None
+            proc.send(f'still {path}')
+            self.still_cv.wait_for(lambda: self.still_reply is not None, timeout=6)
+            r = self.still_reply
+        if not r or 'still' not in r:
+            raise AppError('failed', (r or {}).get('still_error') or 'The camera gave no picture.')
+        try:
+            with open(path, 'rb') as f:
+                data = f.read()
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        page_eval('window.__kyleCameraStill && window.__kyleCameraStill()')
+        log('camera: took a still for the agent,', len(data) // 1024, 'KB')
+        return data
+
+
+class Machine:
+    """The Pi's own state, from /proc and /sys: heat (a state like the Mac's, and degrees), throttling, load,
+    memory, network, uptime. A Pi is always on mains power."""
+
+    def __init__(self, root=''):
+        self.root, self.last_cpu = root, None
+
+    def _read(self, path):
+        try:
+            with open(self.root + path) as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def temp_c(self):
+        t = self._read('/sys/class/thermal/thermal_zone0/temp')
+        return round(int(t) / 1000, 1) if t and t.strip().lstrip('-').isdigit() else None
+
+    @staticmethod
+    def thermal(c):
+        # A Pi 4 slows itself at 80 °C (85 °C hard): fair from 70, serious from 80, critical from 85.
+        return None if c is None else 'nominal' if c < 70 else 'fair' if c < 80 else 'serious' if c < 85 else 'critical'
+
+    def throttled(self):
+        """Undervoltage (now) and throttling (now), from the firmware; None where vcgencmd isn't there."""
+        if self.root or not shutil.which('vcgencmd'):
+            return None
+        try:
+            r = subprocess.run(['vcgencmd', 'get_throttled'], capture_output=True, text=True, timeout=3)
+            v = int(r.stdout.strip().split('=')[1], 16)
+            return {'undervolt': bool(v & 0x1), 'throttled': bool(v & 0x6)}
+        except Exception:
+            return None
+
+    def cpu(self):
+        s = self._read('/proc/stat')
+        if not s:
+            return None
+        f = [int(x) for x in s.split('\n', 1)[0].split()[1:]]
+        idle, total = f[3] + (f[4] if len(f) > 4 else 0), sum(f[:8])
+        last, self.last_cpu = self.last_cpu, (idle, total)
+        if not last or total <= last[1]:
+            return None
+        return round((1 - (idle - last[0]) / (total - last[1])) * 100)
+
+    def memory(self):
+        s = self._read('/proc/meminfo')
+        if not s:
+            return None
+        m = {l.split(':')[0]: int(l.split()[1]) for l in s.splitlines() if len(l.split()) >= 2 and l.split()[1].isdigit()}
+        if not m.get('MemTotal') or 'MemAvailable' not in m:
+            return None
+        return round((1 - m['MemAvailable'] / m['MemTotal']) * 100)
+
+    def network(self):
+        """(wifi|ethernet|other|none, Wi-Fi signal in dBm or None), from the default route."""
+        s = self._read('/proc/net/route') or ''
+        iface = next((l.split()[0] for l in s.splitlines()[1:] if len(l.split()) > 2 and l.split()[1] == '00000000'), None)
+        if not iface:
+            return 'none', None
+        kind = 'wifi' if iface.startswith('wl') else 'ethernet' if iface.startswith(('eth', 'en')) else 'other'
+        rssi = None
+        if kind == 'wifi':
+            for l in (self._read('/proc/net/wireless') or '').splitlines()[2:]:
+                p = l.split()
+                if p and p[0].rstrip(':') == iface and len(p) > 3:
+                    try:
+                        rssi = int(float(p[3].rstrip('.')))
+                    except ValueError:
+                        pass
+        return kind, rssi
+
+    def read(self):
+        c = self.temp_c()
+        net, rssi = self.network()
+        up = self._read('/proc/uptime')
+        d = {'thermal': self.thermal(c), 'temp_c': c, 'power': 'ac', 'cpu': self.cpu(), 'memory': self.memory(),
+             'display_asleep': power.asleep, 'network': net, 'wifi_rssi': rssi,
+             'uptime_s': int(float(up.split()[0])) if up else None}
+        t = self.throttled()
+        if t:
+            d.update(t)
+        return {k: v for k, v in d.items() if v is not None}
+
+
+class Sense:
+    """Module sense: start {session}, stop, status, now. Readings of the room (from the mic's levels and the camera's
+    counts) and the Pi, as live input kind "sense": it looks every second, works out a reading every 5 s, and sends
+    one when something that matters changed and at least every 60 s, as the Mac does."""
+
+    def __init__(self, mic, camera, machine=None):
+        self.mic, self.camera, self.machine = mic, camera, machine or Machine()
+        self.session, self.gen = None, 0
+
+    def run(self, action, a):
+        if action == 'start':
+            if not isinstance(a.get('session'), str) or not a['session']:
+                raise AppError('bad_args', 'sense.start needs the session.')
+            self.start(a['session'])
+        elif action == 'stop':
+            self.stop()
+        elif action == 'now':
+            return self.reading()
+        elif action != 'status':
+            raise AppError('unavailable', f'This Pi has no sense.{action}.')
+        return {'on': self.session is not None}
+
+    def start(self, session):
+        if self.session == session:
+            return
+        self.gen += 1
+        self.session = session
+        threading.Thread(target=self.watch, args=(session, self.gen), daemon=True).start()
+        # The streams an agent can route live (0.10): declared to Kyle once a run, with the session's first reading.
+        declare_streams()
+        log('sense: on')
+
+    def stop(self):
+        if self.session:
+            log('sense: off')
+        self.gen += 1
+        self.session = None
+
+    def reading(self, levels=None):
+        mic, cam = self.mic, self.camera
+        room = {'mic': mic.state, 'camera': cam.status()['state']}
+        if mic.state == 'listening':
+            ls = levels if levels else [mic.level]
+            avg = sum(ls) / len(ls)
+            room['sound_dbfs'] = int(round(avg * 40 - 60))  # the level maps -60..-20 dBFS to 0..1: back to dBFS
+            loud = sum(1 for v in ls if v >= 0.6) / len(ls)
+            room['talking'] = bool(mic.last_heard and time.time() - mic.last_heard < 10) or loud >= 0.4
+        if cam.state == 'on' and cam.room:
+            room.update({k: cam.room[k] for k in ('people', 'faces', 'light') if k in cam.room})
+        return {'kind': 'sense', 'room': room, 'device': self.machine.read()}
+
+    @staticmethod
+    def key(r):
+        """What has to change for a reading to go up before the minute is out."""
+        room, d = r.get('room', {}), r.get('device', {})
+        band = str((room['sound_dbfs'] + 60) // 10) if 'sound_dbfs' in room else '-'
+        return '|'.join(str(x) for x in (room.get('mic'), room.get('camera'), room.get('people'), room.get('talking'), band,
+                                           d.get('thermal'), d.get('undervolt'), d.get('throttled'), d.get('display_asleep'), d.get('network')))
+
+    def watch(self, session, g, every=1.0, post=None):
+        post = post or post_input
+        last_key, last_sent, tick = None, 0.0, 0
+        self.mic.levels.clear()
+        while self.gen == g:
+            tick += 1
+            if tick % 5 == 0:
+                levels = list(self.mic.levels)
+                self.mic.levels.clear()
+                r = self.reading(levels)
+                k = self.key(r)
+                if k != last_key or time.time() - last_sent >= 60:
+                    last_key, last_sent = k, time.time()
+                    ok, over = post({**r, 'session': session})
+                    if not ok:
+                        log('sense: a reading wasn\'t taken')
+                    elif over and self.gen == g:
+                        log('sense: the session ended; stopped')
+                        self.stop()
+                        # The camera and mic of that session too (review C7): a page that reloaded mid-session never
+                        # sends their stop, and the camera would stay open, light on, until the next session.
+                        if getattr(self.camera, 'session', None) == session:
+                            log('camera: the session ended; stopped')
+                            self.camera.stop()
+                        if getattr(self.mic, 'session', None) == session:
+                            self.mic.stop()
+                        return
+            time.sleep(every)
+
+
+# ---- publish (0.10): live routes (AiBBS lib/display/live-route, throwcast-live). The owner's AI routes this Pi's
+# camera, or one of its streams (machine: the Pi itself; room: its mic and camera readings), to another screen. Kyle sends
+# live.publish with a pass; a kyle-pi-feeds publish process sends it through Cloudflare (hardware H.264 for video),
+# and this tells Kyle it's up (live route published, with the media Worker's receipt). Media never passes through
+# Kyle or this helper. The camera is lent to the route while it runs: the camera feed (stills, counts) pauses.
+
+STREAM_RATE = {'machine': 0.2, 'room': 1.0}  # seconds between readings sent on a data route
+STREAMS = [
+    {'name': 'machine', 'about': 'This Pi: SoC temperature (temp_c) and heat state, CPU and memory use (%), Wi-Fi signal (wifi_rssi dBm), undervoltage and throttling, uptime',
+     'rate_hz': 5, 'chart': ['cpu', 'temp_c', 'memory', 'wifi_rssi']},
+    {'name': 'room', 'about': 'What this Pi\'s mic and camera pick up: their state, sound level (sound_dbfs), talking, people and faces the camera sees (wherever it points), light 0-1',
+     'rate_hz': 1, 'chart': ['sound_dbfs', 'people', 'light']},
+]
+
+
+def publish_installed():
+    """aiortc and PyAV in the feeds venv (install.sh, 0.10)."""
+    if not feeds_installed():
+        return False
+    lib = os.path.join(os.path.dirname(os.path.dirname(FEEDS_PY)), 'lib')
+    try:
+        return any(os.path.isdir(os.path.join(lib, d, 'site-packages', 'aiortc')) for d in os.listdir(lib))
+    except OSError:
+        return False
+
+
+def post_screen(body, timeout=15):
+    """Anything to /screen/action as this screen; the JSON answer, or None."""
+    status, o = as_screen('/screen/action', body, timeout)
+    if 200 <= status < 300:
+        return o
+    log('publish: Kyle refused', body.get('type'), body.get('name'), 'HTTP', status) if status else log('publish: Kyle wasn\'t reached')
+    return None
+
+class Publisher:
+    """Module live: publish {route, worker, pass, kind, stream, track?, channel?, control?, until}, unpublish {route},
+    extend {route, until}. One kyle-pi-feeds publish process per route."""
+
+    def __init__(self, camera, sense, machine=None):
+        self.camera, self.sense, self.machine = camera, sense, machine or Machine()
+        self.routes = {}  # route id -> {proc, args, gen}
+        self.lock = threading.RLock()
+        self.lent = False
+
+    def run(self, action, a):
+        rid = a.get('route')
+        if not isinstance(rid, str) or not rid:
+            raise AppError('bad_args', f'live.{action} needs the route.')
+        if action == 'publish':
+            self.publish(a)
+        elif action == 'unpublish':
+            self.stop(rid)
+        elif action == 'extend':
+            r = self.routes.get(rid)
+            if r and a.get('until'):
+                r['args']['until'] = a['until']
+                r['proc'].send(json.dumps({'until': a['until']}))
+        else:
+            raise AppError('unavailable', f'This Pi has no live.{action}.')
+        return {'routes': sorted(self.routes)}
+
+    def publish(self, a):
+        if not publish_installed():
+            raise AppError('unavailable', 'Publishing isn\'t installed on this Pi yet (it comes with the 0.10 update).')
+        kind, stream = a.get('kind'), a.get('stream')
+        # The pass goes only to an https Worker on the public internet (review C23), never this Pi's LAN.
+        w = urllib.parse.urlsplit(str(a.get('worker') or ''))
+        if w.scheme != 'https' or not w.hostname or w.username or w.password or not public_host(w.hostname):
+            raise AppError('bad_args', 'The media Worker must be an https address on the internet.')
+        if kind == 'video':
+            device = None if CAMERA_FILE else camera_device()
+            if not device and not CAMERA_FILE:
+                raise AppError('unavailable', 'This Pi has no camera.')
+            args = ['--pattern'] if CAMERA_FILE else ['--device', device]
+        elif kind == 'data' and stream in STREAM_RATE:
+            args = []
+        else:
+            raise AppError('unavailable', f'This Pi has no stream "{stream}" to publish.')
+        with self.lock:
+            self.stop(a['route'])
+            if kind == 'video':
+                self.lend()
+            gen = random.random()
+            # The route (with its pass) on stdin, not the command line, where any local user could read it (review C17).
+            proc = Sidecar(['publish', '--route', '-'] + args, lambda m: self.msg(a['route'], gen, m), lambda m: self.ended(a['route'], gen, m))
+            proc.send(json.dumps(a))
+            self.routes[a['route']] = {'proc': proc, 'args': a, 'gen': gen}
+        if kind == 'data':
+            threading.Thread(target=self.feed, args=(a['route'], gen, stream), daemon=True).start()
+        log('publish:', kind, stream, 'route', a['route'][:8], 'to', a.get('to'))
+
+    def lend(self):
+        """The webcam goes to the route: the camera feed lets go of it (one process can hold a V4L2 camera)."""
+        if not self.lent and self.camera.session:
+            self.camera.close()
+            self.camera.error = 'The camera is being sent live to another screen.'
+            self.camera.set('unavailable', force=True)
+        self.lent = True
+
+    def reclaim(self):
+        if self.lent and not any(r['args'].get('kind') == 'video' for r in self.routes.values()):
+            self.lent = False
+            if self.camera.session:
+                with self.camera.lock:
+                    self.camera.open()
+
+    def stop(self, rid):
+        with self.lock:
+            r = self.routes.pop(rid, None)
+            if r:
+                r['proc'].stop()
+                log('publish: stopped route', rid[:8])
+                self.reclaim()
+
+    def stop_all(self):
+        for rid in list(self.routes):
+            self.stop(rid)
+
+    def feed(self, rid, gen, stream):
+        """A data route's readings, from the Pi itself or the room, into the publisher."""
+        while True:
+            # The route taken once a turn (review C14): one replaced or ended between a check and a send ends this loop.
+            with self.lock:
+                r = self.routes.get(rid)
+            if not r or r.get('gen') != gen:
+                return
+            data = self.machine.read() if stream == 'machine' else self.sense.reading()['room']
+            r['proc'].send(json.dumps({'data': data}))
+            time.sleep(STREAM_RATE[stream])
+
+    def msg(self, rid, gen, m):
+        r = self.routes.get(rid)
+        if not r or r['gen'] != gen:
+            return
+        if 'published' in m:
+            o = post_screen({'v': 1, 'type': 'live', 'name': 'route', 'route': rid, 'state': 'published', 'receipt': m['published']})
+            log('publish: route', rid[:8], 'is up;', 'Kyle has it' if o else 'Kyle didn\'t take it')
+        elif 'control' in m:
+            # What the target sent back (a person driving): to the agent, as live input.
+            post_input({'kind': 'event', 'name': 'control', 'data': m['control']})
+        elif 'ended' in m:
+            self.stop(rid)
+
+    def ended(self, rid, gen, m):
+        r = self.routes.get(rid)
+        if not r or r['gen'] != gen:
+            return
+        with self.lock:
+            self.routes.pop(rid, None)
+            self.reclaim()
+        log('publish: route', rid[:8], 'failed:', m.get('error'))
+        post_screen({'v': 1, 'type': 'live', 'name': 'route', 'route': rid, 'state': 'failed', 'error': str(m.get('error') or 'It stopped.')[:200]})
+
+
+def public_host(host):
+    """True when every address the host resolves to is on the public internet (not this Pi, the LAN or link-local)."""
+    import ipaddress
+    try:
+        addrs = {a[4][0] for a in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)}
+    except OSError:
+        return False
+    return bool(addrs) and all(ipaddress.ip_address(a.split('%')[0]).is_global for a in addrs)
+
+
+def as_screen(path, body, timeout=15, page=None):
+    """POST JSON to Kyle as this screen (its cookie from the page): (HTTP status, answer or None). Status 0 when there's
+    no cookie or Kyle wasn't reached. The one way the helper talks to Kyle as the screen (review C21)."""
+    page = page or apps.page
+    secret = page and not page.dead and screen_cookie(page)
+    if not secret:
+        return 0, None
+    req = urllib.request.Request(SERVER + path, method='POST', data=json.dumps(body).encode(),
+                                 headers={'Content-Type': 'application/json', 'Cookie': f'{COOKIE}={secret}'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            try:
+                return r.status, json.loads(raw) if raw else None
+            except ValueError:
+                return r.status, None
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception:
+        return 0, None
+
+
+def fetch_file(h, page=None):
+    """A file Kyle sent this Pi for a device tool (protocol section 17): GET its link as this screen (its cookie), only
+    from this Pi's own Kyle, up to its stated size, checked against its sha256. An fd open on the bytes (an unnamed
+    temp file), for the module; raises device_module.ToolError."""
+    import hashlib, tempfile
+    url = h.get('url') or ''
+    if not url.startswith(SERVER + '/screen/file/'):
+        raise device_module.ToolError('bad_args', 'That file link isn\'t from this screen\'s Kyle.')
+    page = page or apps.page
+    secret = page and not page.dead and screen_cookie(page)
+    if not secret:
+        raise device_module.ToolError('unavailable', 'The Pi doesn\'t have this screen\'s cookie.')
+    want, digest, got = h['bytes'], hashlib.sha256(), 0
+    f = tempfile.TemporaryFile()
+    try:
+        req = urllib.request.Request(url, headers={'Cookie': f'{COOKIE}={secret}'})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                got += len(chunk)
+                if got > want:
+                    raise device_module.ToolError('failed', 'The file from Kyle is bigger than it said.')
+                digest.update(chunk)
+                f.write(chunk)
+        if got != want or digest.hexdigest() != h['sha256']:
+            raise device_module.ToolError('failed', 'The file from Kyle didn\'t arrive whole (size or checksum).')
+        f.flush()
+        return os.dup(f.fileno())
+    except urllib.error.HTTPError as e:
+        raise device_module.ToolError('failed', f'Kyle refused the file ({e.code}): it may have expired; send it again.')
+    except (OSError, ValueError) as e:
+        raise device_module.ToolError('failed', f'Getting the file from Kyle failed: {type(e).__name__}.')
+    finally:
+        f.close()
+
+
+def post_action(body, timeout=15):
+    """A screen action (/screen/action, as this screen). (HTTP status, answer); status 0 when Kyle wasn't reached."""
+    return as_screen('/screen/action', body, timeout)
+
+class Notices:
+    """Inbox notices from device modules (a print finished or failed): an event with a notice, sent once (its id), kept
+    on disk and tried again every minute until Kyle has it, so one that happens while the Pi is offline still arrives."""
+
+    def __init__(self, path, post=None):
+        self.path, self.post = path, post or post_action
+        self.lock = threading.Lock()
+        self.flushing = threading.Lock()  # one flush at a time; add() never waits on the network (review C20)
+        try:
+            with open(path) as f:
+                self.queue = json.load(f)
+        except (OSError, ValueError):
+            self.queue = []
+
+    def save(self):
+        private_write(self.path, json.dumps(self.queue))
+
+    def add(self, nid, event, notice):
+        with self.lock:
+            if any(q['id'] == nid for q in self.queue):
+                return
+            self.queue.append({'id': nid, 'event': event, 'notice': {**notice, 'id': nid}})
+            self.save()
+        threading.Thread(target=self.flush, daemon=True).start()
+
+    def flush(self):
+        if not self.flushing.acquire(blocking=False):
+            return  # one is running: it takes what was added, or the next minute's does
+        try:
+            while True:
+                with self.lock:
+                    q = self.queue[0] if self.queue else None
+                if q is None:
+                    return
+                # Posted outside the lock: add() doesn't wait on the network.
+                status, _ = self.post({'v': 1, 'type': 'action', 'name': 'event', 'args': {'name': q['event'], 'notice': q['notice']}})
+                if 200 <= status < 300 or (400 <= status < 500 and status != 429):
+                    # Sent (or Kyle will never take it: logged, not tried forever).
+                    log('notice:', q['event'], 'sent' if status < 300 else f'refused, HTTP {status}')
+                    with self.lock:
+                        if q in self.queue:
+                            self.queue.remove(q)
+                        self.save()
+                else:
+                    return  # offline or busy: the rest wait, in order
+        finally:
+            self.flushing.release()
+
+    def run(self, every=60):
+        while True:
+            time.sleep(every)
+            if self.queue:
+                self.flush()
+
+
+def iso_time(t):
+    return time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(t)) + f'.{int(t * 1000) % 1000:03d}Z'
+
+
+# Device abilities with Kyle's contract (Kyle device protocol, section 15): declared by name alone, and Kyle's
+# description, args and wait apply. 0.16: the Pi declares them instead of the chime and screen user-agent tokens.
+ABILITIES = [{'name': 'chime.play'}, {'name': 'screen.wake'}, {'name': 'screen.sleep'}]
+
+
+PROTOCOL = '1.2'  # the device protocol this Pi speaks (section 16; 1.2: modules' about and instructions)
+
+
+def declared_tools():
+    """The tools this Pi gives an AI (device tools v1): its chime and screen power always, and each running device
+    module's (0.17)."""
+    mods = modules.tools()
+    return ABILITIES + ([STATUS_TOOL] if mods else []) + mods
+
+
+def declare_tools(post=None, state={}):
+    """Tell Kyle the tools this Pi has when they change (a module came, went or changed its tools), and once each run
+    (so a list clears what a module left). A declaration replaces the last. True when Kyle has the current list."""
+    post = post or post_screen
+    tools = declared_tools()
+    key = (json.dumps(tools, sort_keys=True), json.dumps(modules.versions()))
+    if state.get('sent') == key:
+        return True
+    if post({'v': 1, 'type': 'tools', 'tools': tools, 'protocol': PROTOCOL, 'modules': modules.versions()}):
+        state['sent'] = key
+        log('tools: declared', ', '.join(t['name'] for t in tools) or 'none')
+        return True
+    return False
+
+
+def watch_tools(every=5.0):
+    while True:
+        try:
+            ok = declare_tools()
+        except Exception as e:
+            log('tools:', e)
+            ok = False
+        time.sleep(every if ok else 60)  # Kyle refused or is out of reach (or doesn't know device tools yet): not every 5 s
+
+
+# What the mic hears, as text (0.16, section 15): lines go up as items of this stream, read as "room: …".
+TRANSCRIPT_STREAM = {'name': 'transcript', 'kind': 'transcript', 'about': 'What this Pi\'s mic hears, as text, transcribed on this Pi (no sound leaves it)'}
+
+
+def declared_streams():
+    """The streams this Pi declares to Kyle: transcript when it has a mic, machine and room when it can publish them,
+    and each running device module's."""
+    has_mic = feeds_installed() and hardware()['mic']
+    return ([TRANSCRIPT_STREAM] if has_mic else []) + (STREAMS if publish_installed() else []) + modules.streams()
+
+
+def declare_streams(force=False):
+    """Tell Kyle the streams this Pi has, when they changed since it last did (a declaration replaces the last)."""
+    names = [s['name'] for s in declared_streams()]
+    if names and (force or names != getattr(declare_streams, 'sent', None)):
+        if post_screen({'type': 'streams', 'streams': declared_streams(), 'protocol': PROTOCOL, 'modules': modules.versions()}):
+            declare_streams.sent = names
+
+
+def module_items(post=None, every=5.0):
+    """The device modules' readings as stream items, in a live session (as sense readings go), every 5 s."""
+    post = post or post_input
+    seq = 0
+    while True:
+        time.sleep(every)
+        s = sense.session
+        if not s:
+            continue
+        readings = modules.readings()
+        if readings:
+            declare_streams()
+        for stream, data in readings:
+            seq += 1
+            item = {'kind': 'stream', 'v': 1, 'id': os.urandom(12).hex(), 'stream': stream, 't': iso_time(time.time()), 'seq': seq,
+                    'session': s, 'data': data}
+            ok, over = post(item)
+            if not ok:
+                log('modules:', stream, 'reading wasn\'t taken')
+
+
+mic = Mic()
+camera = Camera()
+sense = Sense(mic, camera)
+publisher = Publisher(camera, sense)
+notices = Notices(os.path.join(STATE, 'notices.json'))
+modules = module_host.Host(lambda op, args: root(op, args, timeout=60), log=log, notices=notices)
+modules.on_unclaimed = lambda: (log('modules: new hardware; checking for our module'), root('update.start', timeout=30))
+
+
+FEED_MODULES = {'mic': mic, 'camera': camera, 'sense': sense}
+
+
+# ---- status view (0.18): a device module's long job (a print) over the board. The module reports a plain status card
+# (device_module.clean_status); the Pi draws it with this one template (no module HTML on the kiosk). Modes per module,
+# set by the owner's AI with status.view: takeover (default: over the board while the job runs), rotation (20 s every
+# 3 min), off. A live session or lease outranks it (the page's #live). Finished: 10 min, then the board. Failed: until
+# a tap. A tap hides it for the rest of that job.
+STATUS_JS = r"""(function () {
+  if (window.__kylePiStatus || window.top !== window) return;
+  var el = null, data = null;
+  function fmt(s) { if (s == null) return ''; s = Math.round(s); var h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+    return h ? h + ' h ' + m + ' min left' : m + ' min left'; }
+  function txt(tag, cls, t) { var e = document.createElement(tag); if (cls) e.className = cls; e.textContent = t == null ? '' : String(t); return e; }
+  function draw() {
+    var live = document.getElementById('live');
+    if (!data || live) { if (el) { el.remove(); el = null; } return; }
+    if (!el) {
+      el = document.createElement('div'); el.id = 'kyle-pi-status';
+      el.style.cssText = 'position:fixed;inset:0;z-index:2147483646;background:#0b0d10;color:#f2f2f2;display:flex;' +
+        'flex-direction:column;justify-content:center;padding:6vh 7vw;box-sizing:border-box;font-family:system-ui,sans-serif;cursor:none';
+      el.addEventListener('click', function () {
+        var d = data; data = null; draw();
+        if (d && window.KyleNative) window.KyleNative.run(JSON.stringify({ module: 'status', action: 'dismiss', args: { module: d.module, job: d.job } }));
+      });
+      document.documentElement.appendChild(el);
+    }
+    var col = data.phase === 'failed' ? '#ff6b5e' : data.phase === 'finished' ? '#5edc8a' : data.phase === 'paused' ? '#f5c451' : '#6cb6ff';
+    el.textContent = '';
+    var t = txt('div', '', data.title); t.style.cssText = 'font-size:4.2vh;opacity:.75;margin-bottom:1vh;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+    var st = txt('div', '', data.state || data.phase); st.style.cssText = 'font-size:9vh;font-weight:700;color:' + col + ';line-height:1.1';
+    el.appendChild(t); el.appendChild(st);
+    if (data.pct != null) {
+      var bar = document.createElement('div'); bar.style.cssText = 'height:2.4vh;background:#22262c;border-radius:1.2vh;margin:4vh 0 1.5vh;overflow:hidden';
+      var fill = document.createElement('div'); fill.style.cssText = 'height:100%;background:' + col + ';width:' + data.pct + '%'; bar.appendChild(fill);
+      el.appendChild(bar);
+      var row = document.createElement('div'); row.style.cssText = 'display:flex;justify-content:space-between;font-size:4.5vh';
+      row.appendChild(txt('span', '', data.pct + '%')); row.appendChild(txt('span', '', fmt(data.eta_s))); el.appendChild(row);
+    }
+    if (data.lines && data.lines.length) {
+      var g = document.createElement('div'); g.style.cssText = 'display:grid;grid-template-columns:repeat(' + Math.min(3, data.lines.length) + ',1fr);gap:3vh 4vw;margin-top:5vh';
+      data.lines.forEach(function (x) { var c = document.createElement('div');
+        var l = txt('div', '', x.label); l.style.cssText = 'font-size:3vh;opacity:.6';
+        var v = txt('div', '', x.value); v.style.cssText = 'font-size:5.5vh;font-weight:600';
+        c.appendChild(l); c.appendChild(v); g.appendChild(c); });
+      el.appendChild(g);
+    }
+    if (data.note) { var n = txt('div', '', data.note); n.style.cssText = 'font-size:3.4vh;opacity:.8;margin-top:5vh'; el.appendChild(n); }
+  }
+  window.__kylePiStatus = function (d) { data = d; draw(); };
+  setInterval(draw, 1000);  // a live session starting or ending
+})();"""
+
+
+class StatusView:
+    ROTATE_EVERY, ROTATE_FOR, FINISHED_FOR = 180, 20, 600
+    MODES = ('takeover', 'rotation', 'off')
+
+    APP_EVERY = 300  # s: a custom view's app is looked up again (a new push changes its address)
+
+    def __init__(self, path, statuses, now=time.time, reading=lambda name: None, find_app=None):
+        self.path, self.statuses, self.now, self.reading = path, statuses, now, reading
+        self.find_app = find_app or self.ask_kyle
+        self.dismissed, self.ended_at, self.shown, self.sent_at = set(), {}, None, 0
+        self.applets = {}  # module: (applet or None, looked up at)
+        try:
+            with open(path) as f:
+                saved = json.load(f)
+            if 'modes' not in saved:  # 0.18.0 kept only the modes
+                saved = {'modes': saved, 'apps': {}}
+            self.modes = {k: v for k, v in saved['modes'].items() if v in self.MODES}
+            self.apps = {k: v for k, v in saved.get('apps', {}).items() if isinstance(v, str)}
+        except (OSError, ValueError, AttributeError, TypeError, KeyError):
+            self.modes, self.apps = {}, {}
+
+    @staticmethod
+    def ask_kyle(ref):
+        """The owner's app by id or name, as the screen page runs it: (applet, None) or (None, why)."""
+        code, a = as_screen('/screen/action', {'v': 1, 'type': 'status_app', 'app': ref})
+        if code == 200 and isinstance(a, dict) and isinstance(a.get('applet'), dict):
+            return a['applet'], None
+        return None, (a or {}).get('error') if isinstance(a, dict) else ('Kyle wasn\'t reached.' if not code else f'Kyle said {code}.')
+
+    def set_mode(self, module, mode, app=None):
+        if mode not in self.MODES:
+            raise AppError('bad_args', 'mode is takeover, rotation or off.')
+        if not isinstance(module, str) or module not in modules.names():
+            raise AppError('bad_args', f'module is one of this Pi\'s device modules: {", ".join(sorted(modules.names())) or "none running"}.')
+        out = {'module': module, 'mode': mode}
+        if app is not None:
+            if not isinstance(app, str) or len(app) > 200:
+                raise AppError('bad_args', 'app is one of your pushed apps (its id or name), or "" for the Pi\'s own view.')
+            if app.strip():
+                applet, why = self.find_app(app.strip())
+                if not applet:
+                    raise AppError('bad_args', f'That app isn\'t one this screen can show: {why}')
+                self.apps[module] = app.strip()
+                self.applets[module] = (applet, self.now())
+                out['app'] = applet.get('name') or app.strip()
+                if not applet.get('runs'):
+                    out['note'] = 'This screen can\'t run that app as it is; the Pi\'s own view shows instead.'
+            else:
+                self.apps.pop(module, None)
+                self.applets.pop(module, None)
+        elif module in self.apps:
+            out['app'] = self.apps[module]
+        self.modes[module] = mode
+        device_module.private_write(self.path, json.dumps({'modes': self.modes, 'apps': self.apps}))
+        return out
+
+    def applet(self, module):
+        ref = self.apps.get(module)
+        if not ref:
+            return None
+        got = self.applets.get(module)
+        if not got or self.now() - got[1] > self.APP_EVERY:
+            a, _ = self.find_app(ref)
+            got = self.applets[module] = (a or (got[0] if got else None), self.now())
+        return got[0]
+
+    def dismiss(self, module, job):
+        self.dismissed.add((str(module), str(job)))
+        return None
+
+    def pick(self):
+        """The card to show now ({module, ...status}) or None."""
+        t = self.now()
+        for name, st in self.statuses():
+            mode = self.modes.get(name, 'takeover')
+            key = (name, st.get('job') or '')
+            if mode == 'off' or key in self.dismissed:
+                continue
+            if st['phase'] in ('finished', 'failed'):
+                first = self.ended_at.setdefault(key, t)
+                if st['phase'] == 'finished' and t - first > self.FINISHED_FOR:
+                    continue
+            if mode == 'rotation' and int(t) % self.ROTATE_EVERY >= self.ROTATE_FOR:
+                continue
+            return dict(st, module=name)
+        return None
+
+    def tick(self, page):
+        card = self.pick()
+        if not page or page.dead:
+            return
+        app = None
+        if card:
+            applet = self.applet(card['module'])
+            if applet:
+                status = {k: v for k, v in card.items() if k != 'module'}
+                app = {'module': card['module'], 'status': status, 'reading': self.reading(card['module']), 'applet': applet}
+        want = (card, app and {k: app[k] for k in ('status', 'reading')}, app and app['applet'].get('base'))
+        if want == self.shown and self.now() - self.sent_at < 10:
+            return
+        # The owner's app, where the page has it (Kyle's screen page runs it); else, or if it can't, the Pi's own view.
+        r = page.call('Runtime.evaluate', {'expression': f'(window.KyleStatusApp ? window.KyleStatusApp({json.dumps(app)}) : false)',
+                                           'returnByValue': True}, timeout=5)
+        shown = bool(app) and (r or {}).get('result', {}).get('result', {}).get('value') is True
+        page.call('Runtime.evaluate', {'expression': STATUS_JS + f';window.__kylePiStatus({json.dumps(None if shown else card)})'}, timeout=5)
+        self.shown, self.sent_at = want, self.now()
+
+    def run(self):
+        while True:
+            try:
+                self.tick(apps.page)
+            except Exception as e:
+                log('status view:', type(e).__name__, str(e)[:120])
+            time.sleep(2)
+
+
+status_view = StatusView(os.path.join(STATE, 'status-views.json'), lambda: modules.statuses(), reading=lambda name: modules.reading(name))
+STATUS_TOOL = {'name': 'status.view', 'about': 'How this screen shows a device module\'s long job (a print) over its board: '
+               'takeover (the default: a status view while the job runs, until it\'s finished 10 min or a failure is '
+               'tapped away), rotation (20 s every 3 min) or off. A live session always comes first.',
+               'args': {'module': {'type': 'string', 'description': 'The device module, like "printer".', 'required': True},
+                        'mode': {'type': 'string', 'description': 'takeover, rotation or off.', 'enum': list(StatusView.MODES), 'required': True},
+                        'app': {'type': 'string', 'description': 'Show it with one of your pushed apps (its id or name) instead of '
+                                'the Pi\'s own view; "" goes back to the Pi\'s. The app gets board values status (the job\'s status '
+                                'card: title, phase, state, pct, eta_s, lines) and reading (the module\'s latest telemetry), '
+                                'updated as the job goes, read-only.'}}}
+
+
+def screen_target():
+    # A load that failed keeps the screen's address here; the page itself is on chrome-error:. Or the Wi-Fi page.
+    with urllib.request.urlopen(f'http://{CDP[0]}:{CDP[1]}/json', timeout=5) as r:
+        targets = json.load(r)
+    pages = [t for t in targets if t.get('type') == 'page']
+    # The kiosk's tab: on one of our pages, or else whatever it's on (one tab), which main() sends back to the screen.
+    return next((t for t in pages if page_kind(t.get('url'))), pages[0] if pages else None)
+
+
+# ---- Wi-Fi (0.13): NetworkManager (nmcli), the Pi OS's own. Scans, joins and says what it's on; the page is ours.
+
+OFFLINE_AFTER = 45  # seconds on Chromium's error page before the Wi-Fi page shows instead
+
+
+def wifi_page_url(offline=False):
+    return 'file://' + WIFI_PAGE + ('?offline=1' if offline else '')
+
+
+# ---- what needs root (0.15): Wi-Fi, the time zone, restart and reset, updates and restarting the kiosk go to
+# kyle-pi-root over its socket. This service runs as kyle-helper, with no sudo.
+
+ROOT_SOCKET = os.environ.get('KYLE_ROOT_SOCKET', '/run/kyle-pi-root/root.sock')
+
+
+def root(op, args=None, timeout=60, call=None):
+    """One root request; its value, or AppError with the root service's code and words."""
+    try:
+        r = (call or kyle_ipc.call)(ROOT_SOCKET, {'op': op, 'args': args or {}}, timeout=timeout)
+    except kyle_ipc.IPCError as e:
+        raise AppError(e.code, str(e))
+    if not r.get('ok'):
+        raise AppError(r.get('code') or 'failed', r.get('error') or 'It failed on the Pi.')
+    return r.get('value')
+
+
+class Wifi:
+    """wifi.scan, status and join: NetworkManager, through the root service. Whether Kyle answers is said here."""
+
+    def __init__(self, server=None, ask=None):
+        self.server, self.ask = server, ask or root
+
+    def run(self, action, args):
+        if action not in ('scan', 'status', 'join'):
+            raise AppError('unknown', f'Wi-Fi has no {action}.')
+        v = self.ask('wifi.' + action, args, timeout=70)
+        if action == 'status':
+            v = {**(v or {}), 'online': self.online()}
+        elif action == 'join':
+            log('Wi-Fi: joined', (v or {}).get('ssid'))
+        return v
+
+    def online(self):
+        try:
+            with urllib.request.urlopen(urllib.request.Request((self.server or SERVER) + '/screen', method='HEAD'), timeout=5) as r:
+                return r.status < 500
+        except urllib.error.HTTPError as e:
+            return e.code < 500
+        except Exception:
+            return False
+
+
+wifi = Wifi()
+
+
+def set_zone(zone, ask=None):
+    """clock.zone: {'status', 'zone', 'changed'} or {'status', 'error'}, as the root service answers it."""
+    try:
+        return (ask or root)('zone.set', {'zone': zone}, timeout=30)
+    except AppError as e:
+        return {'status': 'failed', 'error': str(e)}
+
+
+def restart_pi(reset=False, wait=2, ask=None):
+    time.sleep(wait)
+    log('Asking for a restart' + (' after a reset' if reset else ''))
+    try:
+        (ask or root)('pi.reset' if reset else 'pi.restart', timeout=15)
+    except AppError as e:
+        log('restart:', e)
+
+
+def restart_kiosk(why):
+    log('Restarting the kiosk:', why)
+    try:
+        root('kiosk.restart', {'why': why}, timeout=60)
+    except AppError as e:
+        log('kiosk restart:', e)
+
+
+def main():
+    undim()  # a sleep the last run left: start awake, as the Android app does
+    page, quiet_since, retried, erroring, astray = None, None, 0, None, None
+    threading.Thread(target=cec_keys, args=(lambda: apps.page,), daemon=True).start()
+    threading.Thread(target=watch_hardware, daemon=True).start()
+    threading.Thread(target=modules.forever, kwargs={'on_change': lambda: declare_streams(force=True)}, daemon=True).start()
+    threading.Thread(target=module_items, daemon=True).start()
+    threading.Thread(target=status_view.run, daemon=True).start()
+    threading.Thread(target=watch_tools, daemon=True).start()
+    threading.Thread(target=notices.run, daemon=True).start()
+    while True:
+        try:
+            if page is None or page.dead:
+                t = screen_target()
+                if not t:
+                    raise ConnectionError('no screen page yet')
+                page = Page(t['webSocketDebuggerUrl'])
+                page.setup()
+                apps.page = page
+                log('Connected to', t['url'])
+                # A new page starts with no feeds (review C7): it starts them again itself if it's live.
+                for f in (sense, camera, mic):
+                    try:
+                        f.stop()
+                    except Exception as e:
+                        log('feeds: stopping at a new page failed:', type(e).__name__)
+                quiet_since = None
+            r = page.call('Runtime.evaluate', {'expression': 'location.href', 'returnByValue': True}, timeout=CHECK_EVERY)
+            href = r.get('result', {}).get('result', {}).get('value') if r else None
+            on_error = isinstance(href, str) and href.startswith('chrome-error:')
+            erroring = (erroring or time.time()) if on_error else None
+            # Somewhere that's neither the screen nor the Wi-Fi page (it has no bridge there): back to the screen.
+            astray = (astray or time.time()) if isinstance(href, str) and not on_error and not page_kind(href) else None
+            if astray and time.time() - astray > STRAY_AFTER:
+                log('The tab left the Kyle screen for', str(origin_of(href) or href)[:80] + '; opening the screen again')
+                astray = None
+                page.go(SCREEN_URL)
+            if on_error and time.time() - erroring > OFFLINE_AFTER and os.path.exists(WIFI_PAGE):
+                # Still no Kyle: the Pi's own Wi-Fi page, which goes back to the screen itself once Kyle answers.
+                log('Kyle unreachable for', OFFLINE_AFTER, 's; showing the Wi-Fi page')
+                erroring = None
+                page.go(wifi_page_url(offline=True))
+            elif on_error and time.time() - retried > RETRY_EVERY:
+                # Chromium's error page: no network yet at boot, or the server down. Open the screen again.
+                retried = time.time()
+                log('On the error page; opening the screen again')
+                page.call('Page.navigate', {'url': SCREEN_URL})
+            if r is None:
+                quiet_since = quiet_since or time.time()
+                if time.time() - quiet_since > HUNG_AFTER:
+                    restart_kiosk(f'the page hasn\'t answered for {HUNG_AFTER} s')
+                    page, quiet_since = None, None
+                    time.sleep(15)
+                    continue
+            else:
+                quiet_since = None
+        except Exception as e:
+            if page is not None:
+                log('Lost the page:', e)
+            page = None
+            time.sleep(3)
+            continue
+        time.sleep(CHECK_EVERY)
+
+
+def feed_tokens(hw=None):
+    """The feeds' user-agent tokens (kyle-kiosk): sense always; mic and camera when the Pi has them and their feed;
+    publish (0.10) when the publisher is installed."""
+    hw = hw if hw is not None else hardware()
+    ok = feeds_installed()
+    return [t for t, has in (('mic', ok and hw['mic']), ('camera', ok and hw['camera']), ('sense', True), ('publish', publish_installed())) if has]
+
+
+def watch_hardware(every=30):
+    """A webcam or mic plugged in or out: the kiosk starts again (between sessions) so Kyle hears what it has now."""
+    seen = feed_tokens()
+    while True:
+        time.sleep(every)
+        now = feed_tokens()
+        if now != seen and mic.session is None and camera.session is None:
+            seen = now
+            restart_kiosk('its mic or camera changed: ' + ', '.join(now))
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--tokens']:
+        print('; '.join(feed_tokens()))
+        sys.exit(0)
+    main()

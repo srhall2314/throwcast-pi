@@ -1,0 +1,239 @@
+<!doctype html>
+<!--
+  The Pi's own Wi-Fi page (kyle-pi-helper, 0.13). A file on the Pi, so it works with no network: the helper shows it
+  from the screen's menu (Settings › Wi-Fi) and by itself when the screen can't reach Kyle (?offline=1). It talks only
+  to the helper, over KyleNative (module "wifi"). Touch, a mouse, a keyboard, or a TV remote's arrows, OK and Back.
+  Network names come from the air: they're set as text, never as HTML.
+-->
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wi-Fi</title>
+<style>
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: #0f1115; color: #f2f2f2; font: 400 2.6vh/1.3 system-ui, sans-serif; cursor: default; }
+main { max-width: 110vh; margin: 0 auto; padding: 4vh 4vh 2vh; height: 100%; display: flex; flex-direction: column; }
+h1 { font: 700 5vh/1.1 system-ui, sans-serif; margin: 0 0 1vh; }
+.status { opacity: 0.75; margin-bottom: 2vh; min-height: 3.4vh; }
+.status b { color: #fff; opacity: 1; }
+.offline { background: #3a1d1d; color: #ffd7d7; border-radius: 1.4vh; padding: 1.6vh 2.2vh; margin-bottom: 2vh; }
+.list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 0.8vh; padding: 0.6vh; }
+button { font: inherit; color: inherit; background: #1d2129; border: 0.3vh solid transparent; border-radius: 1.4vh; padding: 1.8vh 2.4vh; text-align: left; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+button:active { background: #2a303b; }
+button.focus { border-color: #5aa0ff; background: #232a36; outline: none; }
+.net { display: flex; align-items: center; gap: 2vh; }
+.net .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.net .meta { opacity: 0.6; font-size: 2.1vh; }
+.bars { display: inline-flex; align-items: flex-end; gap: 0.4vh; height: 2.6vh; }
+.bars i { display: block; width: 0.7vh; background: #f2f2f2; opacity: 0.25; border-radius: 0.2vh; }
+.bars i.on { opacity: 1; }
+.row { display: flex; gap: 1.2vh; margin-top: 1.6vh; }
+.row button { flex: 1; text-align: center; }
+.primary { background: #2f6fde; }
+.primary:active { background: #285fc0; }
+button.primary.focus { background: #3b7cf0; }
+.field { display: flex; align-items: center; gap: 1.6vh; background: #1d2129; border-radius: 1.4vh; padding: 1.8vh 2.4vh; font-size: 3.2vh; min-height: 8vh; margin-bottom: 1.6vh; word-break: break-all; }
+.field .v { flex: 0 1 auto; }
+.field .caret { display: inline-block; width: 0.3vh; height: 3.4vh; background: #5aa0ff; vertical-align: middle; animation: blink 1s steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+.err { color: #ff9b9b; min-height: 3.4vh; margin-bottom: 1vh; }
+.kb { display: flex; flex-direction: column; gap: 0.8vh; }
+.kb .r { display: flex; gap: 0.8vh; justify-content: center; }
+.kb button { flex: 1; max-width: 9vh; padding: 1.6vh 0; text-align: center; font-size: 3vh; }
+.kb button.wide { max-width: 18vh; font-size: 2.4vh; }
+.kb button.space { max-width: 50vh; }
+.hint { opacity: 0.5; font-size: 2vh; margin-top: 1.2vh; text-align: center; }
+.busy { opacity: 0.6; pointer-events: none; }
+</style></head>
+<body><main id="m"></main>
+<script>
+(function () {
+  'use strict';
+  var offline = /[?&]offline=1/.test(location.search);
+  var m = document.getElementById('m');
+  var view = 'list', nets = [], st = null, picked = null, pw = '', show = false, err = '', busy = false, shift = false, sym = false, hidden = false, ssidTyping = false;
+
+  function native(action, args) {
+    var KN = window.KyleNative;
+    if (!KN || typeof KN.run !== 'function') return Promise.resolve({ status: 'failed', error: 'No helper here.' });
+    return Promise.resolve(KN.run(JSON.stringify({ id: 'wifi-' + action, module: 'wifi', action: action, args: args || {} })));
+  }
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function btn(cls, text, fn) { var b = el('button', cls, text); b.addEventListener('click', function (e) { e.preventDefault(); if (!busy) fn(); }); return b; }
+  function bars(sig) {
+    var w = el('span', 'bars');
+    [25, 50, 70, 85].forEach(function (t, i) { var b = el('i', sig >= t ? 'on' : ''); b.style.height = (35 + i * 22) + '%'; w.appendChild(b); });
+    return w;
+  }
+
+  function statusLine() {
+    var s = el('div', 'status');
+    if (!st) { s.textContent = 'Checking…'; return s; }
+    if (st.ssid) { s.appendChild(document.createTextNode('Connected to ')); s.appendChild(el('b', '', st.ssid)); s.appendChild(document.createTextNode(st.online ? ' · Kyle reachable' : ' · Kyle not reachable yet')); }
+    else s.textContent = 'Not connected to Wi-Fi';
+    return s;
+  }
+
+  function draw() {
+    m.innerHTML = '';
+    m.className = busy ? 'busy' : '';
+    if (view === 'list') {
+      m.appendChild(el('h1', '', 'Wi-Fi'));
+      if (offline) m.appendChild(el('div', 'offline', 'This screen can’t reach Kyle. Pick a network to get it back online; it returns to its board by itself once it can.'));
+      m.appendChild(statusLine());
+      if (err) m.appendChild(el('div', 'err', err));
+      var list = el('div', 'list');
+      if (!nets.length) list.appendChild(el('div', 'status', busy ? 'Looking for networks…' : 'No networks found.'));
+      nets.forEach(function (n) {
+        var b = btn('net', null, function () { pick(n); });
+        b.appendChild(el('span', 'name', n.ssid));
+        b.appendChild(el('span', 'meta', n.current ? 'Connected' : n.saved ? 'Saved' : n.secure ? 'Secured' : 'Open'));
+        b.appendChild(bars(n.signal));
+        list.appendChild(b);
+      });
+      m.appendChild(list);
+      var row = el('div', 'row');
+      row.appendChild(btn('', 'Scan again', scan));
+      row.appendChild(btn('', 'Other network…', function () { hidden = true; ssidTyping = true; picked = { ssid: '', secure: true }; pw = ''; err = ''; view = 'type'; draw(); }));
+      row.appendChild(btn('primary', offline ? 'Try Kyle again' : 'Done', function () { native('done'); }));
+      m.appendChild(row);
+    } else {
+      m.appendChild(el('h1', '', ssidTyping ? 'Network name' : picked.ssid));
+      m.appendChild(el('div', 'status', ssidTyping ? 'Type the name of the hidden network.' : 'Type its password.'));
+      var f = el('div', 'field');
+      var shown = ssidTyping ? picked.ssid : (show ? pw : pw.replace(/./g, '•'));
+      f.appendChild(el('span', 'v', shown));
+      f.appendChild(el('span', 'caret'));
+      m.appendChild(f);
+      m.appendChild(el('div', 'err', err));
+      m.appendChild(keyboard());
+      m.appendChild(el('div', 'hint', 'Arrows and OK to type · Back to cancel'));
+    }
+    focusFirst();
+  }
+
+  var ROWS = {
+    abc: ['1234567890', 'qwertyuiop', 'asdfghjkl', 'zxcvbnm'],
+    sym: ['1234567890', '!@#$%^&*()', '-_=+[]{};:', '\'",.<>/?\\|`~'],
+  };
+  function keyboard() {
+    var kb = el('div', 'kb');
+    (sym ? ROWS.sym : ROWS.abc).forEach(function (r, i) {
+      var row = el('div', 'r');
+      if (i === 3 && !sym) row.appendChild(btn('wide', shift ? '⇧ ABC' : '⇧', function () { shift = !shift; draw(); }));
+      r.split('').forEach(function (ch) {
+        var c = !sym && shift ? ch.toUpperCase() : ch;
+        row.appendChild(btn('', c, function () { type(c); }));
+      });
+      if (i === 3) row.appendChild(btn('wide', '⌫', back));
+      kb.appendChild(row);
+    });
+    var last = el('div', 'r');
+    last.appendChild(btn('wide', sym ? 'ABC' : '#+=', function () { sym = !sym; draw(); }));
+    last.appendChild(btn('space', 'space', function () { type(' '); }));
+    if (!ssidTyping) last.appendChild(btn('wide', show ? 'Hide' : 'Show', function () { show = !show; draw(); }));
+    last.appendChild(btn('wide', 'Cancel', cancel));
+    last.appendChild(btn('wide primary', ssidTyping ? 'Next' : 'Join', submit));
+    kb.appendChild(last);
+    return kb;
+  }
+  function type(c) {
+    err = '';
+    if (ssidTyping) { if (picked.ssid.length < 32) picked.ssid += c; }
+    else if (pw.length < 63) pw += c;
+    if (shift && !sym) shift = false;
+    redraw();
+  }
+  function back() { if (ssidTyping) picked.ssid = picked.ssid.slice(0, -1); else pw = pw.slice(0, -1); redraw(); }
+  function cancel() { view = 'list'; err = ''; pw = ''; hidden = false; ssidTyping = false; draw(); }
+  function submit() {
+    if (ssidTyping) { if (!picked.ssid) { err = 'Type the network’s name.'; return redraw(); } ssidTyping = false; pw = ''; return draw(); }
+    if (pw.length < 8 && picked.secure) { err = 'A Wi-Fi password has at least 8 characters.'; return redraw(); }
+    join(picked.ssid, pw);
+  }
+  // Redraw the typing view but keep the focused key where it was.
+  function redraw() {
+    var all = keys(), i = all.indexOf(document.querySelector('button.focus'));
+    var label = i >= 0 ? all[i].textContent : null;
+    draw();
+    var again = keys();
+    var j = label ? again.findIndex(function (b) { return b.textContent.toLowerCase() === label.toLowerCase(); }) : -1;
+    if (j >= 0) setFocus(again[j]); else if (i >= 0 && again[i]) setFocus(again[i]);
+  }
+
+  function pick(n) {
+    err = ''; pw = ''; show = false; hidden = false; ssidTyping = false;
+    picked = n;
+    // Open, saved or current: join with no password (NetworkManager has it).
+    if (!n.secure || n.saved || n.current) return join(n.ssid, null);
+    view = 'type'; draw();
+  }
+  function join(ssid, password) {
+    busy = true; err = '';
+    draw();
+    var hint = el('div', 'status', 'Joining ' + ssid + '…'); m.appendChild(hint);
+    native('join', { ssid: ssid, password: password || undefined, hidden: hidden || undefined }).then(function (r) {
+      busy = false;
+      if (r.status === 'done') { view = 'list'; pw = ''; hidden = false; refresh(); scan(); return; }
+      err = r.error || 'Couldn’t join that network.';
+      if (password == null && r.code === 'bad_password') { view = 'type'; }
+      draw();
+    });
+  }
+  function scan() {
+    busy = true; err = view === 'list' ? err : ''; draw();
+    native('scan').then(function (r) { busy = false; if (r.status === 'done') nets = r.value.networks || []; draw(); });
+  }
+  function refresh() {
+    native('status').then(function (r) {
+      if (r.status !== 'done') return;
+      st = r.value;
+      if (view === 'list' && !busy) { var s = m.querySelector('.status'); if (s) s.replaceWith(statusLine()); }
+      // Offline and now Kyle answers: back to the screen.
+      if (offline && st.online) native('done');
+    });
+  }
+
+  // ---- focus for a remote or a keyboard: the nearest button in the arrow's direction
+  function keys() { return Array.prototype.slice.call(m.querySelectorAll('button')); }
+  function setFocus(b) { keys().forEach(function (x) { x.classList.toggle('focus', x === b); }); if (b && b.scrollIntoView) b.scrollIntoView({ block: 'nearest' }); }
+  function focusFirst() {
+    if (document.querySelector('button.focus')) return;
+    var all = keys();
+    var first = view === 'type' ? all.find(function (b) { return b.textContent === 'q' || b.textContent === 'Q' || b.textContent === '!'; }) : all[0];
+    if (first) setFocus(first);
+  }
+  function move(dx, dy) {
+    var all = keys(), cur = document.querySelector('button.focus');
+    if (!cur) return focusFirst();
+    var a = cur.getBoundingClientRect(), ax = a.left + a.width / 2, ay = a.top + a.height / 2, best = null, bestD = Infinity;
+    all.forEach(function (b) {
+      if (b === cur) return;
+      var r = b.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2, ddx = x - ax, ddy = y - ay;
+      if ((dx && Math.sign(ddx) !== dx) || (dy && Math.sign(ddy) !== dy) || (dx && Math.abs(ddx) < 2) || (dy && Math.abs(ddy) < 2)) return;
+      var d = dx ? Math.abs(ddx) + 3 * Math.abs(ddy) : Math.abs(ddy) + 3 * Math.abs(ddx);
+      if (d < bestD) { bestD = d; best = b; }
+    });
+    if (best) setFocus(best);
+  }
+  addEventListener('keydown', function (e) {
+    if (busy) return;
+    var k = e.key;
+    if (k === 'ArrowLeft') move(-1, 0);
+    else if (k === 'ArrowRight') move(1, 0);
+    else if (k === 'ArrowUp') move(0, -1);
+    else if (k === 'ArrowDown') move(0, 1);
+    else if (k === 'Enter') { var b = document.querySelector('button.focus'); if (b) b.click(); }
+    else if (k === 'Escape' || k === 'GoBack' || k === 'BrowserBack') { if (view === 'type') cancel(); else if (!offline) native('done'); }
+    else if (view === 'type' && k === 'Backspace') back();
+    else if (view === 'type' && k.length === 1) type(k);
+    else return;
+    e.preventDefault();
+  });
+  addEventListener('pointerdown', function (e) { var b = e.target.closest && e.target.closest('button'); if (b) setFocus(b); });
+
+  draw();
+  refresh();
+  scan();
+  setInterval(refresh, offline ? 10000 : 20000);
+})();
+</script>
+</body></html>

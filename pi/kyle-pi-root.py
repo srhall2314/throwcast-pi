@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""
+kyle-pi-root: the small root part of a Kyle Pi (0.15, review A1). Standard library only.
+
+Everything else runs as its own user with no sudo: Chromium as kyle (kyle-screen.service), the screen's native half as
+kyle-helper (kyle-pi-helper.service: the bridge, the source proxy and keys, mic, camera, publisher, the device module
+loader), and each device module as dm-<name> (device-module@<name>.service, 0.17). This service does only what needs
+root, asked over a Unix socket that only those users can open, and it checks who asked (SO_PEERCRED) against what each
+may ask:
+
+  kyle-helper:   wifi.scan, wifi.status, wifi.join      NetworkManager; a password goes into a root-only keyfile
+                 zone.set                               the system time zone (timedatectl)
+                 pi.restart, pi.reset                   reboot; a reset first forgets the screen (profile and state)
+                 update.start                           starts kyle-update.service (a signed release, if newer)
+                 kiosk.restart                          restarts kyle-screen (the watchdog, a webcam plugged in)
+                 modules.start, modules.stop {name}     a device module: its user, packages, unit drop-in, unit
+  dm-<name>:     sandbox {job, argv, files}             a program its module.json names, as a throwaway user (below)
+
+It makes no network calls of its own, keeps no secrets and parses only the JSON it is sent (and module.json files).
+
+Sandbox jobs (review decision 4, made general in 0.17). A downloaded model is untrusted input to a large C++ program
+(the printer's slicer), so a module's sandbox job runs as a throwaway user (systemd's DynamicUser) with no network, no
+devices, nothing of the Pi's state in view and only its own work folder writable, one job at a time. The module hands
+over open files, never a path: this service copies the inputs in, runs the program, and copies the outputs back.
+"""
+import fcntl, hashlib, json, os, re, shutil, stat, subprocess, sys, threading, time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, '/usr/local/share/kyle-pi')
+import device_module, kyle_ipc
+
+SOCKET = os.environ.get('KYLE_ROOT_SOCKET', '/run/kyle-pi-root/root.sock')
+STATE = os.environ.get('KYLE_PI_STATE', '/var/lib/kyle-pi')
+SCREEN_USER = 'kyle-helper'
+
+
+def log(*a):
+    print(time.strftime('%H:%M:%S'), *a, flush=True)
+
+
+class AppError(kyle_ipc.IPCError):
+    pass
+
+
+def nm_fields(line):
+    """nmcli -t: fields split on ':', with '\\:' and '\\\\' escaped."""
+    out, cur, i = [], '', 0
+    while i < len(line):
+        ch = line[i]
+        if ch == '\\' and i + 1 < len(line):
+            cur += line[i + 1]; i += 2; continue
+        if ch == ':':
+            out.append(cur); cur = ''
+        else:
+            cur += ch
+        i += 1
+    out.append(cur)
+    return out
+
+
+class Wifi:
+    def __init__(self, run=subprocess.run, connections='/etc/NetworkManager/system-connections'):
+        self.run_cmd, self.connections = run, connections
+
+    def nm(self, args, timeout=40, stdin=None):
+        try:
+            r = self.run_cmd(['nmcli'] + args, capture_output=True, text=True, timeout=timeout, input=stdin)
+        except FileNotFoundError:
+            raise AppError('unavailable', 'This Pi has no NetworkManager (nmcli).')
+        except subprocess.TimeoutExpired:
+            raise AppError('timeout', 'Wi-Fi didn\'t answer in time.')
+        return r
+
+    def run(self, action, args):
+        if action == 'scan':
+            return self.scan()
+        if action == 'status':
+            return self.status()
+        if action == 'join':
+            return self.join(args)
+        raise AppError('unknown', f'Wi-Fi has no {action}.')
+
+    def scan(self):
+        r = self.nm(['-t', '-f', 'IN-USE,SSID,SIGNAL,SECURITY', 'device', 'wifi', 'list', '--rescan', 'yes'])
+        if r.returncode != 0:
+            raise AppError('failed', (r.stderr or r.stdout).strip()[:200] or 'The scan failed.')
+        nets = {}
+        for line in r.stdout.splitlines():
+            f = nm_fields(line)
+            if len(f) < 4 or not f[1]:
+                continue
+            ssid, signal = f[1], int(f[2]) if f[2].isdigit() else 0
+            sec = f[3].strip() not in ('', '--')
+            n = nets.get(ssid)
+            if not n or signal > n['signal']:
+                nets[ssid] = {'ssid': ssid, 'signal': signal, 'secure': sec, 'current': f[0].strip() == '*' or bool(n and n['current'])}
+            elif f[0].strip() == '*':
+                n['current'] = True
+        saved = self.saved()
+        for n in nets.values():
+            n['saved'] = n['ssid'] in saved
+        return {'networks': sorted(nets.values(), key=lambda n: (not n['current'], -n['signal'], n['ssid'].lower()))[:40]}
+
+    def saved(self):
+        """Saved Wi-Fi connections by network name (SSID) → connection name. Imager names its own "netplan-wlan0-<ssid>",
+        so the SSID is read from each one, not guessed from its name."""
+        r = self.nm(['-t', '-f', 'NAME,TYPE', 'connection', 'show'], timeout=10)
+        out = {}
+        for line in (r.stdout.splitlines() if r.returncode == 0 else []):
+            f = nm_fields(line)
+            if len(f) < 2 or 'wireless' not in f[1]:
+                continue
+            q = self.nm(['-t', '-g', '802-11-wireless.ssid', 'connection', 'show', 'id', f[0]], timeout=10)
+            ssid = q.stdout.strip() if q.returncode == 0 else ''
+            if ssid:
+                out.setdefault(ssid, f[0])
+        return out
+
+    def status(self):
+        """What it's on. Whether Kyle answers is the screen service's to say (it has the network; this has no need)."""
+        r = self.nm(['-t', '-f', 'ACTIVE,SSID,SIGNAL', 'device', 'wifi'], timeout=10)
+        ssid, signal = None, None
+        for line in (r.stdout.splitlines() if r.returncode == 0 else []):
+            f = nm_fields(line)
+            if len(f) >= 3 and f[0] == 'yes':
+                ssid, signal = f[1], int(f[2]) if f[2].isdigit() else None
+        return {'ssid': ssid, 'signal': signal}
+
+    def join(self, args):
+        ssid = args.get('ssid')
+        if not isinstance(ssid, str) or not ssid or len(ssid.encode()) > 32 or any(ord(ch) < 32 for ch in ssid):
+            raise AppError('bad_args', 'ssid is the network\'s name, up to 32 bytes.')
+        pw = args.get('password')
+        if pw is not None and (not isinstance(pw, str) or len(pw) > 63 or any(ord(ch) < 32 for ch in pw)):
+            raise AppError('bad_args', 'The password is up to 63 characters.')
+        if pw and len(pw) < 8:
+            raise AppError('bad_password', 'A Wi-Fi password has at least 8 characters.')
+        hidden = args.get('hidden') is True
+        if pw:
+            # A new password: a keyfile only root reads, loaded and brought up by name. The password never goes on a
+            # command line (nmcli's --ask is for people, not scripts), and it's kept for the next boot.
+            # Under a name of its own (review C9): a wrong password drops only this try, and the network's saved good
+            # keyfile stays until this one has joined.
+            name = self.write_keyfile(ssid, pw, hidden)
+            r = self.nm(['--wait', '40', 'connection', 'up', 'id', name], timeout=50)
+            if r.returncode != 0:
+                self.drop_keyfile(name)
+            else:
+                for old in self.keyfiles_for(ssid):
+                    if old != name:
+                        self.drop_keyfile(old)
+        else:
+            known = self.saved().get(ssid)
+            cmd = ['connection', 'up', 'id', known] if known else ['device', 'wifi', 'connect', ssid] + (['hidden', 'yes'] if hidden else [])
+            r = self.nm(['--wait', '40'] + cmd, timeout=50)
+        out = (r.stdout + r.stderr).strip()
+        if r.returncode == 0:
+            log('Wi-Fi: joined', ssid)
+            return {'ssid': ssid, 'joined': True}
+        log('Wi-Fi: joining', ssid, 'failed:', out[:200])
+        if re.search(r'[Ss]ecrets were required|password|802-11-wireless-security|psk|key-mgmt', out):
+            raise AppError('bad_password', 'That password didn\'t work.' if pw else 'This network needs a password.')
+        if re.search(r'No network with SSID|not found|No suitable device', out):
+            raise AppError('not_found', 'That network isn\'t in range.')
+        raise AppError('failed', 'Couldn\'t join that network.')
+
+    def keyfile_path(self, name):
+        return os.path.join(self.connections, name + '.nmconnection')
+
+    @staticmethod
+    def keyfile_base(ssid):
+        return 'kyle-' + hashlib.sha1(ssid.encode()).hexdigest()[:10]
+
+    def keyfiles_for(self, ssid):
+        """The names of the keyfiles this Pi wrote for a network: the one from before 0.15.2, and tries since."""
+        base = self.keyfile_base(ssid)
+        try:
+            files = os.listdir(self.connections)
+        except OSError:
+            return []
+        return sorted(f[:-len('.nmconnection')] for f in files
+                      if f.endswith('.nmconnection') and re.fullmatch(re.escape(base) + r'(-[0-9a-f]{6})?', f[:-len('.nmconnection')]))
+
+    def write_keyfile(self, ssid, pw, hidden=False):
+        import uuid
+        name = self.keyfile_base(ssid) + '-' + uuid.uuid4().hex[:6]
+        # An SSID as NetworkManager's keyfile reads it: as is when plain, else as its bytes (65;66;...).
+        plain = re.fullmatch(r"[A-Za-z0-9 _.@+:/()!?'-]+", ssid) and ssid == ssid.strip()
+        ssid_line = ssid if plain else ''.join(f'{b};' for b in ssid.encode())
+        psk = pw.replace('\\', '\\\\')
+        # GKeyFile drops spaces at either end of a value: escaped, they stay.
+        lead, trail = len(psk) - len(psk.lstrip(' ')), len(psk) - len(psk.rstrip(' '))
+        if lead or trail:
+            core = psk.strip(' ')
+            psk = ('\\s' * lead + core + '\\s' * trail) if core else '\\s' * len(psk)
+        body = (f'[connection]\nid={name}\nuuid={uuid.uuid4()}\ntype=wifi\nautoconnect=true\n\n'
+                f'[wifi]\nmode=infrastructure\nssid={ssid_line}\n' + ('hidden=true\n' if hidden else '') +
+                f'\n[wifi-security]\nkey-mgmt=wpa-psk\npsk={psk}\n\n[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n')
+        path = self.keyfile_path(name)
+        fd = os.open(path + '.tmp', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            f.write(body)
+        os.replace(path + '.tmp', path)
+        self.nm(['connection', 'load', path], timeout=15)
+        return name
+
+    def drop_keyfile(self, name):
+        self.nm(['connection', 'delete', 'id', name], timeout=15)
+        try:
+            os.remove(self.keyfile_path(name))
+        except OSError:
+            pass
+
+wifi = Wifi()
+
+
+ZONEINFO = '/usr/share/zoneinfo'
+ZONE_NAME = re.compile(r'^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$')
+
+
+def current_zone(run=subprocess.run):
+    r = run(['timedatectl', 'show', '-p', 'Timezone', '--value'], capture_output=True, text=True)
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip()
+    try:
+        return os.path.relpath(os.path.realpath('/etc/localtime'), ZONEINFO)
+    except Exception:
+        return None
+
+
+def set_zone(zone, run=subprocess.run, zoneinfo=ZONEINFO):
+    """clock.zone: the system time zone, by its IANA name. {'status', 'zone', 'changed'} or {'status', 'error'}."""
+    if not isinstance(zone, str) or not ZONE_NAME.match(zone):
+        return {'status': 'failed', 'error': 'zone is an IANA time zone, like "America/New_York".'}
+    path = os.path.realpath(os.path.join(zoneinfo, zone))
+    if not path.startswith(os.path.realpath(zoneinfo) + os.sep) or not os.path.isfile(path):
+        return {'status': 'failed', 'error': f'This Pi doesn\'t know the time zone "{zone}".'}
+    if current_zone(run) == zone:
+        return {'status': 'done', 'zone': zone, 'changed': False}
+    r = run(['timedatectl', 'set-timezone', zone], capture_output=True, text=True)
+    if r.returncode != 0:
+        log('clock.zone', zone, 'failed:', (r.stderr or '').strip()[:200])
+        return {'status': 'failed', 'error': f'Setting the time zone failed: {(r.stderr or "").strip()[:200]}'}
+    log('clock.zone: now', zone)
+    return {'status': 'done', 'zone': zone, 'changed': True}
+
+
+KIOSK_USER = 'kyle'  # 0.15: the kiosk's own user (no sudo, no SSH); 'pi' stays the admin login
+DEFAULT_ZONE = 'Etc/UTC'
+
+
+def kiosk_profile(user=KIOSK_USER):
+    """Chromium's profile for the kiosk's user (kyle-kiosk sets no --user-data-dir): the screen's cookie lives here."""
+    import pwd
+    try:
+        home = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        return None
+    return os.path.join(home, '.config', 'chromium')
+
+
+def forget_screen(state=None, profile=None, run=subprocess.run):
+    """A reset: what this Pi knows of its owner goes. Chromium's profile (the screen's cookie: a new code next start), and
+    everything in the state folder (source keys, app stores, caches, the job buffer, printer files, notices). Wi-Fi, the
+    installed release and the setup stay. Returns what it removed, for the log."""
+    state = state or STATE
+    gone = []
+    # Nothing writes the state back while it goes: the kiosk, the screen service and the device modules stop first.
+    run(['systemctl', 'stop', 'kyle-screen', 'kyle-pi-helper', 'device-module@*'], check=False)
+    # Each device module's own state (print files, job buffers, notices) goes too; the modules themselves stay.
+    mstate = os.environ.get('DEVICE_MODULES_STATE', '/var/lib/device-modules')
+    if state is STATE and os.path.isdir(mstate):
+        for name in os.listdir(mstate):
+            shutil.rmtree(os.path.join(mstate, name), ignore_errors=True)
+            gone.append(os.path.join(mstate, name))
+    # The kiosk's profile, and the one a Pi from before 0.15 kept under pi (install.sh moves it; this is in case).
+    for p in ([profile] if profile is not None else [kiosk_profile(), kiosk_profile('pi')]):
+        if p and os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+            gone.append(p)
+    if os.path.isdir(state):
+        for name in os.listdir(state):
+            path = os.path.join(state, name)
+            # The monitor's own brightness, saved while dimmed, stays: the helper's start puts it back (review C8), so
+            # a reset while asleep or dimmed doesn't leave the new pairing code on a black screen.
+            if name == 'screen' and os.path.isdir(path):
+                kept = os.path.join(path, 'brightness')
+                for sub in os.listdir(path):
+                    p = os.path.join(path, sub)
+                    if p == kept:
+                        continue
+                    if os.path.isdir(p) and not os.path.islink(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+                    gone.append(p)
+                continue
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            gone.append(path)
+    run(['timedatectl', 'set-timezone', DEFAULT_ZONE], check=False)
+    return gone
+
+
+def restart_pi(reset=False, wait=2, run=subprocess.run):
+    time.sleep(wait)
+    if reset:
+        log('Reset: forgot', ', '.join(forget_screen(run=run)) or 'nothing')
+    log('Restarting the Pi' + (' after a reset' if reset else ''))
+    run(['systemctl', 'reboot'], check=False)
+
+
+
+
+def restart_kiosk(why):
+    log('Restarting the kiosk:', why)
+    subprocess.run(['systemctl', 'restart', 'kyle-screen'], check=False)
+
+
+def start_update(run=subprocess.run):
+    r = run(['systemctl', 'start', '--no-block', 'kyle-update.service'], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AppError('failed', f'kyle-update would not start: {(r.stderr or "").strip()[:200]}')
+    log('update: kyle-update started')
+    return {}
+
+
+# ---- device modules: start and stop them as their own users, and their sandbox jobs
+
+MODULES_DIR = os.environ.get('DEVICE_MODULES_DIR', '/opt/device-modules')
+UNIT_DIR = os.environ.get('DEVICE_UNIT_DIR', '/etc/systemd/system')
+SANDBOX_DIR = os.environ.get('DEVICE_SANDBOX_DIR', '/var/lib/device-sandbox')  # root 0700; each job's folder in it
+SANDBOX_LOCK = threading.Lock()  # one job at a time: a slicer can take a GB of memory
+INSTALLING = set()
+ARG = re.compile(r'^[A-Za-z0-9_.,:=%+@/-]{1,200}$')
+FILE_NAME = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,39}$')
+MAX_IN = 200 * 1024 * 1024
+MAX_OUT = 200 * 1024 * 1024
+
+
+def module_of(user):
+    """The module a dm-<name> user runs, or None."""
+    return user[3:] if user.startswith('dm-') and device_module.NAME.match(user[3:]) else None
+
+
+def manifest(name):
+    if not isinstance(name, str) or not device_module.NAME.match(name):
+        raise AppError('bad_args', 'name is a module name.')
+    try:
+        return device_module.read_manifest(os.path.join(MODULES_DIR, name))
+    except device_module.ManifestError as e:
+        raise AppError('bad_module', f'{name}: {e}')
+
+
+def unit_dropin(m):
+    """What the manifest asks for, as the module unit's drop-in: its groups, and no network when it needs none."""
+    groups = ' '.join(['kyle-pi'] + [g for g in m['needs']['groups'] if group_exists(g)])
+    lines = ['[Service]', f'SupplementaryGroups={groups}']
+    if m['needs']['network'] == 'none':
+        lines += ['PrivateNetwork=yes', 'IPAddressDeny=any', 'RestrictAddressFamilies=AF_UNIX']
+    elif m['needs']['network'] == 'lan':
+        lines += ['IPAddressAllow=localhost link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7',
+                  'IPAddressDeny=any']
+    return '\n'.join(lines) + '\n'
+
+
+def group_exists(g):
+    import grp
+    try:
+        grp.getgrnam(g)
+        return True
+    except KeyError:
+        return False
+
+
+def module_start(name, run=subprocess.run):
+    """Its user, its packages (the first time: apt, which can take minutes, so in the background), its unit's drop-in,
+    then the unit. {state: started|installing}."""
+    m = manifest(name)
+    user = f'dm-{name}'
+    if run(['id', user], capture_output=True).returncode != 0:
+        run(['useradd', '--system', '--no-create-home', '--home-dir', '/nonexistent', '--shell', '/usr/sbin/nologin',
+             '--comment', f'Device module {name}', user], check=True, capture_output=True)
+    d = os.path.join(UNIT_DIR, f'device-module@{name}.service.d')
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    path = os.path.join(d, 'needs.conf')
+    want = unit_dropin(m)
+    try:
+        with open(path) as f:
+            same = f.read() == want
+    except OSError:
+        same = False
+    if not same:
+        with open(path, 'w') as f:
+            f.write(want)
+        run(['systemctl', 'daemon-reload'], capture_output=True)
+    missing = [p for p in m['packages'] if run(['dpkg', '-s', p], capture_output=True).returncode != 0]
+    if missing:
+        if name in INSTALLING:
+            return {'state': 'installing'}
+        INSTALLING.add(name)
+
+        def install():
+            try:
+                log('modules:', name, 'needs', ' '.join(missing))
+                # apt needs the network, which this service hasn't: it runs as its own unit (names checked by read_manifest).
+                pk = ' '.join(missing)
+                r = run(['systemd-run', '--quiet', '--wait', '--collect', '--pipe', f'--unit=device-module-packages-{name}',
+                         '-p', 'Environment=DEBIAN_FRONTEND=noninteractive', '/bin/sh', '-c',
+                         f'apt-get install -y --no-install-recommends {pk} || {{ apt-get update && apt-get install -y --no-install-recommends {pk}; }}'],
+                        capture_output=True, text=True, timeout=1800)
+                if r.returncode != 0:
+                    log('modules:', name, 'packages failed:', (r.stderr or '').strip()[-200:])
+                run(['systemctl', 'start', f'device-module@{name}'], capture_output=True)
+            finally:
+                INSTALLING.discard(name)
+        threading.Thread(target=install, daemon=True).start()
+        return {'state': 'installing'}
+    run(['systemctl', 'start', f'device-module@{name}'], capture_output=True)
+    return {'state': 'started'}
+
+
+def module_stop(name, run=subprocess.run):
+    if not isinstance(name, str) or not device_module.NAME.match(name):
+        raise AppError('bad_args', 'name is a module name.')
+    run(['systemctl', 'stop', f'device-module@{name}'], capture_output=True)
+    return {'state': 'stopped'}
+
+
+def sandbox_cmd(unit, work, memory_mb, timeout_s):
+    """systemd-run for one job: a throwaway user (DynamicUser), no network, only /work (its own folder) writable."""
+    props = [
+        'DynamicUser=yes',            # a user made for this run and gone after it; also ProtectSystem=strict, PrivateTmp
+        'PrivateNetwork=yes', 'IPAddressDeny=any', 'RestrictAddressFamilies=AF_UNIX',
+        'PrivateDevices=yes', 'ProtectHome=yes', 'ProtectProc=invisible', 'ProcSubset=pid',
+        'ProtectKernelTunables=yes', 'ProtectKernelModules=yes', 'ProtectKernelLogs=yes', 'ProtectControlGroups=yes',
+        'ProtectClock=yes', 'ProtectHostname=yes', 'RestrictNamespaces=yes', 'RestrictRealtime=yes', 'LockPersonality=yes',
+        'NoNewPrivileges=yes', 'CapabilityBoundingSet=', 'SystemCallArchitectures=native',
+        'SystemCallFilter=@system-service', 'SystemCallFilter=~@privileged',
+        # Nothing of the Pi's own state, or anyone's keys, in view: /var/lib is an empty folder in there.
+        'TemporaryFileSystem=/var/lib /run /srv /mnt /media /opt',
+        f'BindPaths={work}:/work', 'WorkingDirectory=/work', 'Environment=HOME=/work',
+        f'MemoryMax={memory_mb}M', 'MemorySwapMax=0', f'RuntimeMaxSec={timeout_s}', 'Nice=10', 'CPUWeight=20',
+        'LimitFSIZE=250M', 'LimitNOFILE=256', 'TasksMax=64', 'UMask=0022',
+    ]
+    return ['systemd-run', '--quiet', '--wait', '--collect', '--pipe', f'--unit={unit}', '--service-type=exec'] + \
+        [x for p in props for x in ('-p', p)]
+
+
+def copy_fd(src_fd, dst_fd, limit):
+    n = 0
+    while True:
+        chunk = os.read(src_fd, 1 << 20)
+        if not chunk:
+            return n
+        n += len(chunk)
+        if n > limit:
+            raise AppError('too_big', 'The file is too big.')
+        os.write(dst_fd, chunk)
+
+
+def sandbox_job(module, a, fds, run=subprocess.run):
+    """sandbox {job, argv, files: [{name, mode: r|w}]} with one open file per entry, from module dm-<module>.
+    Runs the manifest's exec for that job with argv in a throwaway sandbox: the r files copied in, the w files copied
+    back out if the program left plain files by those names. {rc, tail}: its exit code and its last line."""
+    job, argv, files = a.get('job'), a.get('argv'), a.get('files')
+    spec = manifest(module)['sandbox'].get(job) if isinstance(job, str) else None
+    if not spec:
+        raise AppError('bad_args', f'{module}\'s module.json has no sandbox job "{job}".')
+    if not isinstance(argv, list) or len(argv) > 64 or not all(isinstance(x, str) and ARG.match(x) for x in argv):
+        raise AppError('bad_args', 'argv is a list of plain arguments.')
+    for x in argv:
+        if '/' in x.split('=', 1)[-1] and not x.split('=', 1)[-1].startswith('/work/'):
+            raise AppError('bad_args', 'A path in argv is under /work/.')
+        if '..' in x:
+            raise AppError('bad_args', 'No .. in argv.')
+    if not isinstance(files, list) or len(files) != len(fds) or not 1 <= len(fds) <= device_module.MAX_FDS:
+        raise AppError('bad_args', 'files names each open file handed over.')
+    names = set()
+    for f, fd in zip(files, fds):
+        if not isinstance(f, dict) or not isinstance(f.get('name'), str) or not FILE_NAME.match(f['name']) or f['name'] in names \
+                or f.get('mode') not in ('r', 'w'):
+            raise AppError('bad_args', 'Each file has a plain name and mode r or w.')
+        names.add(f['name'])
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise AppError('bad_args', 'Each file is a plain file.')
+        if f['mode'] == 'w' and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+            raise AppError('bad_args', f'{f["name"]} is open for writing.')
+    if not os.access(spec['exec'], os.X_OK):
+        raise AppError('unavailable', f'{spec["exec"]} isn\'t installed on this Pi.')
+    with SANDBOX_LOCK:
+        os.makedirs(SANDBOX_DIR, mode=0o700, exist_ok=True)
+        os.chmod(SANDBOX_DIR, 0o700)
+        jid = 'j' + os.urandom(8).hex()
+        work = os.path.join(SANDBOX_DIR, jid)
+        os.mkdir(work, 0o700)
+        try:
+            for f, src in zip(files, fds):
+                if f['mode'] != 'r':
+                    continue
+                fd = os.open(os.path.join(work, f['name']), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+                try:
+                    os.fchmod(fd, 0o644)  # the throwaway user reads it
+                    os.lseek(src, 0, os.SEEK_SET)
+                    copy_fd(src, fd, MAX_IN)
+                finally:
+                    os.close(fd)
+            # The throwaway user writes here; nobody else can reach it (SANDBOX_DIR is root's alone).
+            os.chmod(work, 0o1777)
+            cmd = sandbox_cmd(f'device-sandbox-{module}-{jid}', work, spec['memory_mb'], spec['timeout_s']) + [spec['exec'], *argv]
+            t0 = time.time()
+            r = run(cmd, capture_output=True, text=True, timeout=spec['timeout_s'] + 60)
+            tail = ((r.stderr or r.stdout or '').strip().splitlines()[-1:] or [''])[0][:200]
+            if r.returncode == 0:
+                for f, dst in zip(files, fds):
+                    if f['mode'] != 'w':
+                        continue
+                    # What the throwaway user left, as a plain file of its own and nothing it could point elsewhere.
+                    try:
+                        fd = os.open(os.path.join(work, f['name']), os.O_RDONLY | os.O_NOFOLLOW)
+                    except OSError:
+                        return {'rc': 1, 'tail': f'It left no {f["name"]}.'}
+                    try:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid == 0:
+                            return {'rc': 1, 'tail': f'{f["name"]} isn\'t a plain file.'}
+                        os.ftruncate(dst, 0)
+                        os.lseek(dst, 0, os.SEEK_SET)
+                        copy_fd(fd, dst, MAX_OUT)
+                    finally:
+                        os.close(fd)
+            log('sandbox:', module, job, 'rc', r.returncode, f'{time.time() - t0:.0f} s', tail[:80] if r.returncode else '')
+            return {'rc': r.returncode, 'tail': tail}
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+# ---- the socket
+
+def handle(msg, fds, user):
+    if not isinstance(msg, dict):
+        raise AppError('bad_args', 'A request is a JSON object.')
+    op, a = msg.get('op'), msg.get('args') or {}
+    if not isinstance(a, dict):
+        raise AppError('bad_args', 'args is an object.')
+    if module_of(user):
+        if op == 'sandbox':
+            return {'ok': True, 'value': sandbox_job(module_of(user), a, fds)}
+        raise AppError('not_allowed', f'A device module can\'t ask for {op}.')
+    if user != SCREEN_USER:
+        raise AppError('not_allowed', 'Not yours to ask.')
+    if op == 'modules.start':
+        return {'ok': True, 'value': module_start(a.get('name'))}
+    if op == 'modules.stop':
+        return {'ok': True, 'value': module_stop(a.get('name'))}
+    if op in ('wifi.scan', 'wifi.status', 'wifi.join'):
+        return {'ok': True, 'value': wifi.run(op.split('.')[1], a)}
+    if op == 'zone.set':
+        r = set_zone(a.get('zone'))
+        return {'ok': True, 'value': r}
+    if op in ('pi.restart', 'pi.reset'):
+        # The screen has its answer already; a moment for it to reach Kyle, then the reboot.
+        threading.Thread(target=restart_pi, args=(op == 'pi.reset',), daemon=True).start()
+        return {'ok': True, 'value': {}}
+    if op == 'update.start':
+        return {'ok': True, 'value': start_update()}
+    if op == 'kiosk.restart':
+        restart_kiosk(str(a.get('why') or 'the screen asked')[:200])
+        return {'ok': True, 'value': {}}
+    raise AppError('unknown', f'The root service has no {op}.')
+
+
+def main():
+    os.umask(0o077)
+    log('kyle-pi-root: listening on', SOCKET)
+    # Group kyle-pi holds the two users that may call; the check above says what each may ask.
+    kyle_ipc.serve(SOCKET, handle, allow=lambda u: u == SCREEN_USER or bool(module_of(u)), group='kyle-pi', mode=0o660, log=log)
+
+
+if __name__ == '__main__':
+    main()

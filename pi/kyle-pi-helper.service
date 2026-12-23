@@ -1,0 +1,44 @@
+[Unit]
+Description=Kyle screen helper: the kiosk's native half (kyle-pi-helper.py), as kyle-helper
+After=kyle-screen.service kyle-pi-root.service
+Wants=kyle-screen.service kyle-pi-root.service
+
+[Service]
+# Not root (0.15, review A1): the bridge, the source proxy and keys, mic, camera, publisher and the watchdog. What
+# needs root (Wi-Fi, time zone, restart, reset, updates, restarting the kiosk) it asks kyle-pi-root for.
+User=kyle-helper
+Group=kyle-helper
+# audio: chimes and tts; video: camera, CEC; input: the CEC remote's keys; i2c: monitor brightness (DDC/CI);
+# kyle-pi: may open kyle-pi-root's socket.
+SupplementaryGroups=audio video input i2c kyle-pi
+EnvironmentFile=/etc/kyle-screen.conf
+ExecStart=/usr/bin/python3 /usr/local/bin/kyle-pi-helper
+Restart=always
+RestartSec=5
+# Its own state only: source keys, app stores, caches, notices (kyle-helper's, 0700).
+StateDirectory=kyle-pi/screen
+StateDirectoryMode=0700
+# ddcutil and friends keep their caches here, not in a home it hasn't got.
+CacheDirectory=kyle-pi-helper
+Environment=XDG_CACHE_HOME=/var/cache/kyle-pi-helper HOME=/var/cache/kyle-pi-helper
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

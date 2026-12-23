@@ -1,0 +1,43 @@
+#!/bin/sh
+# Starts the Kyle screen: Chromium in kiosk mode under cage (kyle-screen.service runs this).
+#
+# - The user agent is Chromium's own plus our client token, so Kyle knows this
+#   is a Pi with a remote (the TV's, over HDMI-CEC, or a keyboard) that can chime,
+#   sleep and wake its screen, photograph it, update itself and run screen apps
+#   (chime, screen, capture, client and apps, all done by kyle-pi-helper), restart or reset itself and join Wi-Fi (restart, wifi: 0.13), and, in a
+#   live session, listen, look and report readings (mic, camera, sense: kyle-pi-feeds), and send its camera or
+#   streams live to another screen (publish, 0.10). Our version and Chrome's are read at each start, so they stay
+#   right after an update (kyle-update) or a Chromium update.
+# - The debugging port is only on 127.0.0.1: kyle-pi-helper uses it to check
+#   the page still answers and to take its screenshot.
+# --policy (kyle-screen.service runs it as root before each start): Chromium's managed policy for the kiosk (review A6).
+# The tab may open only the screen's own origin and the Pi's Wi-Fi page: no other site, no file:// browsing, and no
+# devtools:// (so no DevTools window, while the helper's local debugging port still works). A keyboard user can't
+# open another page and read the screen's cookie there. KYLE_LOCKDOWN=off in /etc/kyle-screen.conf takes it away.
+if [ "$1" = --policy ]; then
+  P=/etc/chromium/policies/managed/kyle.json
+  if [ "${KYLE_LOCKDOWN:-on}" = off ]; then rm -f "$P"; exit 0; fi
+  ORIGIN=$(printf '%s' "$KYLE_SCREEN_URL" | sed -n 's|^\(https\{0,1\}://[A-Za-z0-9.:-]*\).*|\1|p')
+  [ -n "$ORIGIN" ] || { echo "kyle-kiosk: no origin in KYLE_SCREEN_URL; no policy written" >&2; rm -f "$P"; exit 0; }
+  install -d -m 755 /etc/chromium/policies/managed
+  printf '{\n  "URLBlocklist": ["*"],\n  "URLAllowlist": ["%s", "file:///usr/local/share/kyle-pi/wifi.html", "about:blank", "about:srcdoc"]\n}\n' "$ORIGIN" > "$P.tmp"
+  chmod 644 "$P.tmp" && mv "$P.tmp" "$P"
+  exit 0
+fi
+K=$(cat /usr/local/share/kyle-pi/VERSION 2>/dev/null || echo 0.6)
+# chime and screen (0.16): declared as tools by the helper, not tokens here (Kyle device protocol, section 15).
+# Feeds (0.9): sense always; mic and camera when a USB mic or webcam is plugged in (the helper restarts us when that changes).
+F=$(/usr/bin/python3 /usr/local/bin/kyle-pi-helper --tokens 2>/dev/null)
+V=$(/usr/bin/chromium --version 2>/dev/null | grep -o '[0-9][0-9]*\.[0-9.]*' | head -1)
+UA="Mozilla/5.0 (X11; Linux $(uname -m)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${V:-156.0.0.0} Safari/537.36 KyleClient/${K} (pi; remote; capture; client; restart; wifi; apps; clock${F:+; $F})"
+# No pointer: a 7-inch touch monitor counts as a mouse, so cage drew an arrow mid-screen. Cage takes its
+# cursors from the theme named default on XCURSOR_PATH: ours is all transparent (install.sh). KYLE_CURSOR=show in
+# /etc/kyle-screen.conf keeps the normal pointer.
+if [ "${KYLE_CURSOR:-hide}" != show ] && [ -d /usr/local/share/kyle-pi/cursors/default ]; then
+  export XCURSOR_PATH=/usr/local/share/kyle-pi/cursors XCURSOR_THEME=default XCURSOR_SIZE=24
+fi
+exec /usr/bin/cage -s -- /usr/bin/chromium --kiosk --ozone-platform=wayland --noerrdialogs --disable-infobars --no-first-run \
+  --hide-crash-restore-bubble --password-store=basic --disable-features=Translate,MediaRouter --check-for-update-interval=31536000 \
+  --disable-pinch --overscroll-history-navigation=0 \
+  --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 \
+  --user-agent="$UA" "$KYLE_SCREEN_URL"

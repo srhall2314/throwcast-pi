@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""
+device-module: the device modules on this Pi (/opt/device-modules). Standard library only.
+
+  device-module list            each module: version, signed or local, hardware there, running
+  device-module check <folder>  is this module.json right? (no root needed; use it while writing one)
+  device-module reload          rescan now (after adding or changing a module); restarts the changed ones
+  device-module logs <name>     its journal
+  device-module run <name>      what its systemd unit runs (as dm-<name>): its "run" command in its folder
+  device-module update          our signed modules: install what this Pi's hardware needs, update what's installed
+
+reload and update need root (sudo). kyle-update runs update after its own check, and the screen helper starts
+kyle-update when new hardware is plugged in.
+
+Our modules ("official"): Kyle serves a catalog (modules.json) signed with the module key (module_signers), listing
+each module's version, tarball, SHA-256 and detect rule. update installs one when its hardware is plugged in and no
+local folder has its name, and updates an installed one when the catalog has a newer version, never while it's busy
+(a print). A local module (one you put in /opt/device-modules yourself) is never touched.
+"""
+import json, os, re, shutil, subprocess, sys, tempfile, urllib.request
+
+sys.path.insert(0, '/usr/local/share/kyle-pi')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import device_module as dm
+
+RELOAD = '/run/device-modules/reload'
+SHARE = '/usr/local/share/kyle-pi'
+OFFICIAL = os.environ.get('DEVICE_MODULES_OFFICIAL', '/var/lib/kyle-pi/modules-official.json')
+SIGNERS = os.environ.get('DEVICE_MODULE_SIGNERS', os.path.join(SHARE, 'module_signers'))
+TARBALL = re.compile(r'^[a-z][a-z0-9_]{0,28}-[0-9][0-9A-Za-z.+-]{0,40}\.tar\.gz$')
+SHA = re.compile(r'^[0-9a-f]{64}$')
+
+
+def log(*a):
+    print('device-module:', *a, flush=True)
+
+
+def catalog_url():
+    if os.environ.get('DEVICE_MODULES_URL'):
+        return os.environ['DEVICE_MODULES_URL'].rstrip('/')
+    conf = {}
+    try:
+        for line in open('/etc/kyle-screen.conf'):
+            k, _, v = line.strip().partition('=')
+            conf[k] = v.strip('"\'')
+    except OSError:
+        pass
+    if conf.get('DEVICE_MODULES_URL'):
+        return conf['DEVICE_MODULES_URL'].rstrip('/')
+    screen = conf.get('KYLE_SCREEN_URL', '')
+    return screen.split('/screen')[0] + '/screen/modules' if '/screen' in screen else None
+
+
+def fetch(url, path, limit):
+    with urllib.request.urlopen(url, timeout=120) as r, open(path, 'wb') as f:
+        n = 0
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                return
+            n += len(chunk)
+            if n > limit:
+                raise ValueError('too big')
+            f.write(chunk)
+
+
+def verify(path, sig):
+    r = subprocess.run(['ssh-keygen', '-Y', 'verify', '-f', SIGNERS, '-I', 'device-module-release', '-n', 'device-module',
+                        '-s', sig], stdin=open(path, 'rb'), capture_output=True)
+    return r.returncode == 0
+
+
+def sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def newer(a, b):
+    n = lambda v: [int(x) for x in re.match(r'^(\d+)\.(\d+)\.(\d+)', v).groups()]
+    return n(a) > n(b)
+
+
+def busy(name):
+    try:
+        r = dm.call(os.path.join('/run/device-modules', name, 'module.sock'), {'op': 'state'}, timeout=5)
+        return bool(r.get('ok') and (r.get('value') or {}).get('busy'))
+    except dm.IPCError:
+        return False
+
+
+def read_official():
+    try:
+        with open(OFFICIAL) as f:
+            o = json.load(f)
+        return o if isinstance(o, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def install(entry, base, tmp, official):
+    """One module from the catalog into /opt/device-modules/<name>, swapped in whole."""
+    name = entry['name']
+    t = os.path.join(tmp, entry['tarball'])
+    fetch(f'{base}/{entry["tarball"]}', t, 200 << 20)
+    if sha256(t) != entry['sha256']:
+        raise ValueError('its SHA-256 doesn\'t match the catalog')
+    new = os.path.join(dm.MODULES_DIR, f'.{name}.new')
+    shutil.rmtree(new, ignore_errors=True)
+    os.makedirs(new, mode=0o755)
+    r = subprocess.run(['tar', '-xzf', t, '-C', new, '--no-same-owner', '--no-same-permissions'], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise ValueError('it didn\'t unpack: ' + r.stderr.strip()[:200])
+    for root_, dirs, files in os.walk(new):
+        for f in files + dirs:
+            p = os.path.join(root_, f)
+            if os.path.islink(p):
+                raise ValueError('it has a link in it')
+    # read_manifest wants the folder named as the module: check it under its own name in the temp folder
+    check = os.path.join(tmp, name)
+    shutil.copytree(new, check)
+    m = dm.read_manifest(check)
+    if m['name'] != name or m['version'] != entry['version']:
+        raise ValueError('its module.json doesn\'t match the catalog')
+    with open(os.path.join(new, '.signed'), 'w') as f:
+        f.write(entry['version'])
+    subprocess.run(['chmod', '-R', 'u=rwX,go=rX', new])
+    final = os.path.join(dm.MODULES_DIR, name)
+    old = os.path.join(dm.MODULES_DIR, f'.{name}.old')
+    shutil.rmtree(old, ignore_errors=True)
+    if os.path.exists(final):
+        os.rename(final, old)
+    os.rename(new, final)
+    shutil.rmtree(old, ignore_errors=True)
+    official[name] = entry['version']
+    dm.private_write(OFFICIAL, json.dumps(official))
+    os.chmod(OFFICIAL, 0o644)
+    subprocess.run(['systemctl', 'try-restart', f'device-module@{name}'])
+    log('installed', name, entry['version'])
+
+
+def update():
+    base = catalog_url()
+    if not base or not os.path.exists(SIGNERS):
+        log('no catalog address or no module key here; nothing to do')
+        return 0
+    import module_host
+    tmp = tempfile.mkdtemp()
+    try:
+        cat, sig = os.path.join(tmp, 'modules.json'), os.path.join(tmp, 'modules.json.sig')
+        try:
+            fetch(f'{base}/modules.json', cat, 1 << 20)
+            fetch(f'{base}/modules.json.sig', sig, 64 << 10)
+        except Exception as e:
+            log('no catalog:', e)
+            return 0
+        if not verify(cat, sig):
+            log('the catalog\'s signature doesn\'t check; nothing installed')
+            return 1
+        entries = (json.load(open(cat)) or {}).get('modules') or []
+        official = read_official()
+        ids = module_host.usb_ids()
+        os.makedirs(dm.MODULES_DIR, mode=0o755, exist_ok=True)
+        for e in entries:
+            try:
+                if not (isinstance(e, dict) and dm.NAME.match(str(e.get('name'))) and dm.SEMVER.match(str(e.get('version')))
+                        and TARBALL.match(str(e.get('tarball'))) and SHA.match(str(e.get('sha256')))):
+                    log('skipped a malformed catalog entry')
+                    continue
+                name, here = e['name'], os.path.join(dm.MODULES_DIR, e['name'])
+                if os.path.exists(here) and name not in official:
+                    continue  # a local module by that name: never ours to touch
+                if name in official and os.path.exists(here):
+                    if not newer(e['version'], official[name]):
+                        continue
+                    if busy(name):
+                        log(name, 'is busy; its update waits')
+                        continue
+                elif not module_host.wanted({'detect': e.get('detect') or 'always'}, ids):
+                    continue
+                install(e, base, tmp, official)
+            except Exception as ex:
+                log(e.get('name') if isinstance(e, dict) else '?', 'not installed:', ex)
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def folders():
+    try:
+        return sorted(n for n in os.listdir(dm.MODULES_DIR) if os.path.isdir(os.path.join(dm.MODULES_DIR, n)))
+    except OSError:
+        return []
+
+
+def main(argv):
+    cmd = argv[0] if argv else 'list'
+    if cmd == 'run' and len(argv) == 2:
+        m = dm.read_manifest(os.path.join(dm.MODULES_DIR, argv[1]))
+        folder = os.path.join(dm.MODULES_DIR, m['name'])
+        os.chdir(folder)
+        env = {**os.environ, 'DEVICE_MODULE_NAME': m['name'], 'DEVICE_MODULE_DIR': folder,
+               'PYTHONPATH': '/usr/local/share/kyle-pi' + (':' + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else '')}
+        os.execvpe(m['run'][0], m['run'], env)
+    if cmd == 'check' and len(argv) == 2:
+        try:
+            m = dm.read_manifest(argv[1])
+        except dm.ManifestError as e:
+            print('Not right:', e)
+            return 1
+        print(json.dumps(m, indent=2))
+        return 0
+    if cmd == 'logs' and len(argv) == 2:
+        os.execvp('journalctl', ['journalctl', '-u', f'device-module@{argv[1]}', '-n', '200', '--no-pager'])
+    if cmd == 'reload':
+        os.makedirs(os.path.dirname(RELOAD), exist_ok=True)
+        with open(RELOAD, 'w') as f:
+            f.write(str(os.getpid()))
+        os.chmod(RELOAD, 0o644)
+        import module_host
+        ids = module_host.usb_ids()
+        for name in folders():
+            r = subprocess.run(['systemctl', 'is-active', '--quiet', f'device-module@{name}'])
+            if r.returncode == 0:
+                try:
+                    if not module_host.wanted(dm.read_manifest(os.path.join(dm.MODULES_DIR, name)), ids):
+                        continue  # no longer wanted: the helper's rescan stops it
+                except dm.ManifestError:
+                    continue
+                subprocess.run(['systemctl', 'restart', f'device-module@{name}'])
+                print('restarted', name)
+        print('The screen helper rescans within 5 s.')
+        return 0
+    if cmd == 'update':
+        return update()
+    if cmd == 'list':
+        for name in folders():
+            try:
+                m = dm.read_manifest(os.path.join(dm.MODULES_DIR, name))
+                active = subprocess.run(['systemctl', 'is-active', f'device-module@{name}'], capture_output=True, text=True).stdout.strip()
+                print(f'{name:16} {m["version"]:10} {"official" if name in read_official() else "local":8} {active}')
+            except dm.ManifestError as e:
+                print(f'{name:16} not loaded: {e}')
+        return 0
+    print(__doc__.strip())
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]) or 0)

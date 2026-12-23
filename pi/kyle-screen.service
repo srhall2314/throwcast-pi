@@ -1,0 +1,26 @@
+[Unit]
+Description=Kyle screen (Chromium kiosk under cage)
+After=network-online.target systemd-user-sessions.service seatd.service
+Wants=network-online.target
+Conflicts=getty@tty1.service
+
+[Service]
+User=kyle
+PAMName=login
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+EnvironmentFile=/etc/kyle-screen.conf
+# As root ("+"): the kiosk's Chromium policy, from KYLE_SCREEN_URL (review A6).
+ExecStartPre=+/usr/local/bin/kyle-kiosk --policy
+# The launcher adds our user agent token and the local debugging port (kyle-kiosk).
+ExecStart=/usr/local/bin/kyle-kiosk
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

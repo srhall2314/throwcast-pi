@@ -1,0 +1,26 @@
+[Unit]
+Description=Kyle screen: the small root part (Wi-Fi, time zone, restart, reset, update, device modules and their sandbox)
+After=network.target
+
+[Service]
+# Root, so it does as little as it can (0.15, review A1): no network calls, no secrets, only what kyle-pi-root.py
+# lists, asked over a socket that kyle-helper and kyle-printer (group kyle-pi) may open.
+ExecStart=/usr/bin/python3 /usr/local/bin/kyle-pi-root
+Restart=always
+RestartSec=3
+RuntimeDirectory=kyle-pi-root
+RuntimeDirectoryMode=0755
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

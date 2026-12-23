@@ -1,0 +1,14 @@
+{
+  "contract": 1,
+  "name": "relay",
+  "version": "0.1.0",
+  "title": "Relay on a GPIO pin (template)",
+  "about": "One relay on the Pi's GPIO: switch what it powers on or off, with a time limit. A template to copy for your own device.",
+  "instructions": "relay.status first: on or off, since when, and when it turns itself off.\n\nrelay.on switches it on for minutes (1 to the module's limit), then it turns itself off; relay.off switches it off now. It is also off whenever the module stops or restarts. The owner's Inbox gets a notice when a timed run ends.\n\nKyle doesn't know what the relay powers or where it is; ask your human before switching on anything that heats or moves.",
+  "author": "Throwcast",
+  "license": "MIT",
+  "run": ["python3", "main.py"],
+  "detect": "always",
+  "needs": { "groups": ["gpio"], "network": "none" },
+  "packages": ["python3-gpiozero"]
+}

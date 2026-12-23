@@ -1,0 +1,62 @@
+#!/bin/bash
+# Updates this Pi's Kyle screen client: checks Kyle for a newer release and installs it.
+# Run by kyle-update.timer (after boot, then every 6 hours) and by the client.update action
+# (kyle-pi-helper starts kyle-update.service).
+#
+# A release is a tarball signed with Kyle's Pi release key (kyle-display/pi/release.sh).
+# It's installed only when its signature checks against the key installed here
+# (/usr/local/share/kyle-pi/allowed_signers) and its version is newer than this one.
+set -euo pipefail
+
+main() {
+  . /etc/kyle-screen.conf
+  local base="${KYLE_UPDATE_URL:-${KYLE_SCREEN_URL%/screen*}/screen/clients}"
+  local share=/usr/local/share/kyle-pi
+  local cur; cur=$(cat "$share/VERSION" 2>/dev/null || echo 0)
+  tmp=$(mktemp -d)  # global: the EXIT trap runs after main returns
+  trap 'rm -rf "$tmp"' EXIT
+
+  curl -fsS --max-time 30 "$base/pi.json" -o "$tmp/pi.json"
+  # The manifest: { "version": "0.7", "tarball": "pi-0.7.tar.gz" }. A newer version prints "<version> <tarball>".
+  local next
+  next=$(python3 - "$tmp/pi.json" "$cur" <<'PY'
+import json, re, sys
+m = json.load(open(sys.argv[1]))
+v, t = str(m.get('version', '')), str(m.get('tarball', ''))
+if not re.fullmatch(r'[0-9]+(\.[0-9]+){0,3}', v) or not re.fullmatch(r'pi-[0-9.]+\.tar\.gz', t):
+    sys.exit('kyle-update: the manifest is malformed')
+n = lambda s: [int(x) for x in s.split('.')]
+if n(v) > n(sys.argv[2]):
+    print(v, t)
+PY
+)
+  if [ -z "$next" ]; then
+    echo "kyle-update: up to date ($cur)"
+    modules
+    return 0
+  fi
+  local v=${next% *} tarball=${next#* }
+  # Device modules are their own services: installing core leaves them running (a print goes on).
+  echo "kyle-update: $cur -> $v"
+  curl -fsS --max-time 120 "$base/$tarball" -o "$tmp/$tarball"
+  curl -fsS --max-time 30 "$base/$tarball.sig" -o "$tmp/$tarball.sig"
+  ssh-keygen -Y verify -f "$share/allowed_signers" -I kyle-pi-release -n kyle-pi-update \
+    -s "$tmp/$tarball.sig" < "$tmp/$tarball" >/dev/null
+  mkdir "$tmp/x"
+  tar -xzf "$tmp/$tarball" -C "$tmp/x"
+  if [ "$(cat "$tmp/x/VERSION")" != "$v" ]; then
+    echo "kyle-update: the release says $(cat "$tmp/x/VERSION"), not $v; not installed" >&2
+    return 1
+  fi
+  "$tmp/x/install.sh"
+  echo "kyle-update: installed $v"
+  modules
+}
+
+# Device modules (0.17): our signed ones this Pi's hardware needs, and newer versions of those installed. Local
+# modules are never touched. Its own failure doesn't fail the update.
+modules() {
+  [ -x /usr/local/bin/device-module ] && /usr/local/bin/device-module update || true
+}
+
+main "$@"

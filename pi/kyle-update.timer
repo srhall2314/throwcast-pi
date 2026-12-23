@@ -1,0 +1,10 @@
+[Unit]
+Description=Kyle screen: check for updates after boot, then every 6 hours
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target
