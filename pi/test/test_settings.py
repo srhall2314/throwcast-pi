@@ -17,7 +17,7 @@ MODULES = os.path.join(HERE, '..', '..', 'modules')
 class Format(unittest.TestCase):
     def test_the_alarm_and_the_printer(self):
         a = dm.read_manifest(os.path.join(MODULES, 'alarm'))['settings']
-        self.assertEqual([(i['type'], i.get('key')) for i in a], [('number', 'volume'), ('choice', 'snooze_minutes'), ('choice', 'light_after_minutes')])
+        self.assertEqual([(i['type'], i.get('key')) for i in a], [('number', 'volume'), ('number', 'speaker_level'), ('choice', 'snooze_minutes'), ('choice', 'light_after_minutes')])
         self.assertEqual(a[0]['try'], 'test_sound')
         p = dm.read_manifest(os.path.join(MODULES, 'printer'))['settings']
         self.assertEqual([i['type'] for i in p], ['view', 'choice', 'info'])

@@ -13,7 +13,7 @@ LONGEST = 3 * 3600           # snoozing and all
 CHECKS = (10 * 3600, 1800)   # before the sunrise starts: the speaker and the lights, looked at in time to fix them
 SYNCED = '/run/systemd/timesync/synchronized'
 
-SETTINGS = {'volume': 70, 'snooze_minutes': 9, 'light_after_minutes': 30, 'lights': [], 'inbox': True}
+SETTINGS = {'volume': 70, 'speaker_level': 50, 'snooze_minutes': 9, 'light_after_minutes': 30, 'lights': [], 'inbox': True}
 
 
 def clock_ok(path=SYNCED, uptime='/proc/uptime'):

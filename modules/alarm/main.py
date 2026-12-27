@@ -110,6 +110,7 @@ class Clock:
         self.bridge = bridge or H.Bridge(at('bridge.json'), dm.private_write)
         self.lamps = L.Lamps(self.bridge, log=dm.log, now=now)
         self.player = player or S.Player(self.sounds.load, find=find, log=dm.log)
+        self.player.level = self.settings['speaker_level']
         self.engine = E.Engine(self.schedule, self.routines, self.lamps, self.player, at('state.json'), dm.private_write, self.settings,
                                notice=m.notice, find=find, now=now, ready=ready, log=dm.log)
         self.failed = None  # why the last test sound wasn't heard
@@ -180,7 +181,7 @@ class Clock:
                 'lights_chosen': len(self.settings['lights']), 'lights_left_alone': list(self.lamps.left().values()),
                 'skips_holidays': self.schedule.holidays['on'],
                 **({'on_now': {**{k: f.get(k) for k in ('routine', 'progress')}, **self.engine.now_on()}} if f['mode'] != 'idle' else {}),
-                'settings': {k: self.settings[k] for k in ('volume', 'snooze_minutes', 'light_after_minutes', 'inbox')},
+                'settings': {k: self.settings[k] for k in ('volume', 'speaker_level', 'snooze_minutes', 'light_after_minutes', 'inbox')},
                 **({'to_do': problems} if problems else {})}
 
     def tools(self):
@@ -399,17 +400,23 @@ class Clock:
 
         @tool('settings', 'The clock\'s own settings; give the ones that change.',
               {'volume': {'type': 'number', 'description': '10-100: how loud 100 in a routine is.', 'min': 10, 'max': 100},
+               'speaker_level': {'type': 'number', 'description': '10-100: the speaker\'s own volume (default 50). Lower it if the speaker hisses or crackles, then raise volume to make up.', 'min': 10, 'max': 100},
                'snooze_minutes': {'type': 'number', 'description': '1-30.', 'min': 1, 'max': 30},
                'light_after_minutes': {'type': 'number', 'description': '0-240: how long the light stays on after Stop, before a slow fade off.', 'min': 0, 'max': 240},
                'inbox': {'type': 'boolean', 'description': 'false: no Inbox notices when something is wrong.'}})
         def settings(a):
-            for k, lo, hi in (('volume', 10, 100), ('snooze_minutes', 1, 30), ('light_after_minutes', 0, 240)):
+            for k, lo, hi in (('volume', 10, 100), ('speaker_level', 10, 100), ('snooze_minutes', 1, 30), ('light_after_minutes', 0, 240)):
                 if a.get(k) is not None:
                     self.settings[k] = R.number(a[k], lo, hi, k)
+            if a.get('speaker_level') is not None:
+                self.player.level = self.settings['speaker_level']
+                sp = self.find()
+                if sp:
+                    S.speaker_level(sp['card'], self.player.level)
             if isinstance(a.get('inbox'), bool):
                 self.settings['inbox'] = a['inbox']
             self.save_settings()
-            return {k: self.settings[k] for k in ('volume', 'snooze_minutes', 'light_after_minutes', 'inbox')}
+            return {k: self.settings[k] for k in ('volume', 'speaker_level', 'snooze_minutes', 'light_after_minutes', 'inbox')}
 
         @tool('report', 'Check it all (schedule, speaker, light, sounds) without light or noise, and put the result in the owner\'s Inbox. Once, at the end of setting up; after a fix, alarm.status is enough.', ttl=40)
         def report(a):

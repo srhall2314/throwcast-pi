@@ -45,6 +45,7 @@ check "welcome page with Wi-Fi shows by itself" grep -qF "$WELCOME" "$O/page.jso
 for u in kyle-screen kyle-pi-helper kyle-pi-root seatd NetworkManager; do check "$u runs" run "systemctl is-active $u"; done
 check "daily system updates are on" run 'systemctl is-enabled kyle-os-update.timer && systemctl is-active kyle-os-update.timer'
 check "updates cover Debian security, Debian and Raspberry Pi" run '[ "$(apt-config dump | grep -c "^Unattended-Upgrade::Origins-Pattern:: ")" = 3 ]'
+check "the voice speaks" run 'cd /usr/local/share/kyle-pi/piper && [ "$(ls *.onnx)" = en_US-kristin-medium.onnx ] && [ "$(echo Good morning. | ./piper --model en_US-kristin-medium.onnx --output_raw 2>/dev/null | wc -c)" -gt 20000 ]'
 check "the Wi-Fi country can be read and set" run 'command -v iw && grep -q "^US" /usr/share/zoneinfo/iso3166.tab'
 for u in getty@tty1 userconfig systemd-networkd-wait-online; do check "$u is off" run "[ \"\$(systemctl is-enabled $u)\" = masked ]"; done
 check "first-boot setup finished" run 'cloud-init status --wait | grep -q done'

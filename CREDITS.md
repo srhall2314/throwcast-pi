@@ -8,7 +8,7 @@ None of this is in the repo unless it says so. The install scripts download it, 
 |---|---|---|
 | [Raspberry Pi OS](https://www.raspberrypi.com/software/) and Debian's packages, Chromium among them | the system | each package's own, in `/usr/share/doc` on the Pi |
 | [Piper](https://github.com/rhasspy/piper) 2023.11.14-2, with espeak-ng inside | speaking | MIT; espeak-ng is GPL-3.0 |
-| Piper's voice [en_US lessac, medium](https://huggingface.co/rhasspy/piper-voices/tree/main/en/en_US/lessac/medium) | speaking | made from recordings with [terms of their own](https://www.cstr.ed.ac.uk/projects/blizzard/2013/lessac_blizzard2013/license.html): read them before you sell something with it |
+| Piper's voice en_US kristin, medium, by [Bryce Beattie](https://brycebeattie.com/files/tts/) | speaking | public domain (LibriVox recordings) |
 | [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 2.0.4 | speech to text | Apache-2.0 |
 | [Moonshine](https://github.com/moonshine-ai/moonshine) tiny, English | speech to text | MIT |
 | [Silero VAD](https://github.com/snakers4/silero-vad) | hearing when someone speaks | MIT |

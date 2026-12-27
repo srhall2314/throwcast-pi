@@ -21,7 +21,7 @@ chroot $R /bin/bash -c 'cd /tmp/src/pi && ./install.sh'
 
 # What the client needs must be there: install.sh carries on when a download fails.
 S=$R/usr/local/share/kyle-pi
-for f in $S/piper/piper $S/piper/en_US-lessac-medium.onnx $S/feeds/models/silero_vad.onnx \
+for f in $S/piper/piper $S/piper/en_US-kristin-medium.onnx $S/feeds/models/silero_vad.onnx \
          $S/feeds/models/sherpa-onnx-moonshine-tiny-en-int8/tokens.txt $R/usr/bin/chromium $R/usr/bin/cage; do [ -s "$f" ]; done
 chroot $R /usr/local/share/kyle-pi/feeds/venv/bin/python3 -c 'import sherpa_onnx, aiortc, av, cv2; print("feeds ok")'
 

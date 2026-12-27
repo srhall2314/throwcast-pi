@@ -548,6 +548,14 @@ class Sound(Base):
         put(f'{root}/card3/id', 'UACDemo\n'); put(f'{root}/card3/usbid', '1:2'); put(f'{root}/card3/pcm0p/info')
         self.assertEqual(S.speaker(root, drm), {'device': 'plughw:CARD=UACDemo,DEV=0', 'card': 'UACDemo', 'kind': 'usb'})
 
+    def test_the_speakers_own_volume(self):
+        calls = []
+        class Out:
+            stdout = "Simple mixer control 'PCM',0\nSimple mixer control 'Mic',0\n"
+        S.speaker_level('UACDemo', 40, run=lambda cmd, **k: calls.append(cmd) or Out())
+        self.assertEqual(calls[1:], [['amixer', '-q', '-c', 'UACDemo', 'sset', 'PCM', '40%', 'unmute']])  # never the mic
+        self.assertEqual(S.Player(lambda n: None, find=lambda: None, log=quiet).level, 50)
+
     def test_volume(self):
         self.assertEqual(S.gain(0), 0)
         self.assertEqual(S.gain(100), 1)
@@ -641,6 +649,18 @@ class Tools(Base):
         self.assertNotIn('alarm.face', [t['name'] for t in tools])
         man = dm.read_manifest(os.path.join(HERE, '..'))
         self.assertTrue(set(man['screen']) <= set(self.m.handlers))
+
+    def test_speaker_level(self):
+        set_to = []
+        old, S.speaker_level = S.speaker_level, lambda card, level: set_to.append((card, level))
+        try:
+            self.assertEqual(self.ok('settings')['speaker_level'], 50)
+            self.assertEqual(self.ok('settings', speaker_level=30)['speaker_level'], 30)
+        finally:
+            S.speaker_level = old
+        self.assertEqual((self.player.level, set_to), (30, [('x', 30)]))
+        self.assertFalse(self.call('settings', speaker_level=5)['ok'])
+        self.assertEqual(json.load(open(os.path.join(self.dir, 'settings.json')))['speaker_level'], 30)
 
     def test_a_whole_setting_up(self):
         self.assertTrue(self.ok('status')['to_do'])

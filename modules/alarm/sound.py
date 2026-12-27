@@ -49,14 +49,18 @@ def speaker(asound='/proc/asound', drm='/sys/class/drm'):
     return None
 
 
-def full_volume(card, run=subprocess.run):
-    """The speaker's own volume to the top, so the clock's volume is the only one. Speakers without a control: nothing."""
+SPEAKER_LEVEL = 50  # the speaker's own volume, %: cheap USB speakers hiss and crackle at the top of theirs
+
+
+def speaker_level(card, level=SPEAKER_LEVEL, run=subprocess.run):
+    """The speaker's own volume, set the same every time so the clock's volume means the same; the default leaves room
+    below the top, where cheap USB speakers hiss and crackle. Speakers without a control: nothing."""
     try:
         out = run(['amixer', '-c', card, 'scontrols'], capture_output=True, text=True, timeout=5).stdout
         for name in re.findall(r"Simple mixer control '([^']+)',0", out):
             if re.search(r'mic|capture|input|gain', name, re.I):
                 continue
-            run(['amixer', '-q', '-c', card, 'sset', name, '100%', 'unmute'], capture_output=True, timeout=5)
+            run(['amixer', '-q', '-c', card, 'sset', name, f'{int(level)}%', 'unmute'], capture_output=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -138,6 +142,7 @@ class Player:
         self.thread = None
         self.error = None       # why nothing is heard now
         self.heard_at = 0       # when sound last went out
+        self.level = SPEAKER_LEVEL  # the speaker's own volume, %
 
     def play(self, slot, sound, volume):
         with self.lock:
@@ -195,7 +200,7 @@ class Player:
                     if not where:
                         self.failed('No speaker is plugged in.')
                         continue
-                    full_volume(where['card'])
+                    speaker_level(where['card'], self.level)
                     proc = self.popen(['aplay', '-q', '-D', where['device'], '-t', 'raw', '-f', 'S16_LE', '-c', '1', '-r', str(RATE),
                                        '--buffer-time=400000'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                     sent = 0

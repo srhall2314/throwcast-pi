@@ -116,22 +116,29 @@ sha_ok() {  # sha_ok <file> <sha256>
   echo "$2  $1" | sha256sum -c --status - 2>/dev/null || { echo "$(basename "$1") didn't match its checksum; not used." >&2; return 1; }
 }
 PIPER_SHA=fea0fd2d87c54dbc7078d0f878289f404bd4d6eea6e7444a77835d1537ab88eb
-VOICE_SHA=5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f
-VOICE_JSON_SHA=efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0
+VOICE_SHA=c2206f572df2956c50b1ae3367eebce3853c663e890cba8048cd62b1e4dbe6c7
 MOONSHINE_SHA=d5fe6ec4334fef36255b2a4010412cad4c007e33103fec62fb5d17cad88086f2
 SILERO_SHA=9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6
-# tts: a Piper voice when it downloads (about 80 MB, once); espeak-ng until then, or if it can't.
+# tts: Piper and its voice Kristin (public domain) when they download (about 90 MB, once); espeak-ng until then, or if
+# they can't. 0.24 replaced the voice lessac, whose recordings are for research only: it goes, with or without the new one.
 PIPER=/usr/local/share/kyle-pi/piper
-VOICE=https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/medium/en_US-lessac-medium.onnx
-if [ ! -x "$PIPER/piper" ] && [ "$(uname -m)" = aarch64 ]; then
+VOICE=en_US-kristin-medium
+rm -f "$PIPER"/en_US-lessac-medium.onnx*
+if [ "$(uname -m)" = aarch64 ]; then
   ( set +e
     t=$(mktemp -d)
-    curl -fsSL --max-time 300 -o "$t/p.tgz" https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_aarch64.tar.gz \
-      && curl -fsSL --max-time 600 -o "$t/v.onnx" "$VOICE" && curl -fsSL --max-time 60 -o "$t/v.onnx.json" "$VOICE.json" \
-      && sha_ok "$t/p.tgz" $PIPER_SHA && sha_ok "$t/v.onnx" $VOICE_SHA && sha_ok "$t/v.onnx.json" $VOICE_JSON_SHA \
-      && tar -xzf "$t/p.tgz" -C "$t" && rm -rf "$PIPER" && mv "$t/piper" "$PIPER" \
-      && mv "$t/v.onnx" "$PIPER/en_US-lessac-medium.onnx" && mv "$t/v.onnx.json" "$PIPER/en_US-lessac-medium.onnx.json" \
-      && echo "Piper installed." || echo "Piper didn't download; tts uses espeak-ng."
+    if [ ! -x "$PIPER/piper" ]; then
+      curl -fsSL --max-time 300 -o "$t/p.tgz" https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_aarch64.tar.gz \
+        && sha_ok "$t/p.tgz" $PIPER_SHA && tar -xzf "$t/p.tgz" -C "$t" && rm -rf "$PIPER" && mv "$t/piper" "$PIPER" \
+        && echo "Piper installed." || echo "Piper didn't download; tts uses espeak-ng."
+    fi
+    if [ -x "$PIPER/piper" ] && [ ! -f "$PIPER/$VOICE.onnx" ]; then
+      # The .onnx last: the helper speaks with it as soon as it's there.
+      curl -fsSL --max-time 600 -o "$t/v.tbz" https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-$VOICE.tar.bz2 \
+        && sha_ok "$t/v.tbz" $VOICE_SHA && tar -xjf "$t/v.tbz" -C "$t" && v="$t/vits-piper-$VOICE" \
+        && mv "$v/$VOICE.onnx.json" "$PIPER/" && mv "$v/MODEL_CARD" "$PIPER/$VOICE.MODEL_CARD" && mv "$v/$VOICE.onnx" "$PIPER/" \
+        && echo "The voice is installed." || echo "The voice didn't download; tts uses espeak-ng until the next update."
+    fi
     rm -rf "$t" ) || true
 fi
 
