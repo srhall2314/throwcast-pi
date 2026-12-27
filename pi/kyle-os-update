@@ -1,0 +1,59 @@
+#!/bin/bash
+# Keeps this Pi's system patched (0.22, Dec 24 review, finding 1): Debian, Raspberry Pi and Chromium packages, with
+# unattended-upgrades. kyle-os-update.timer runs it once a day. kyle-update only updates our own files.
+#
+# - Nothing is touched while a device module is busy (a print): it waits for the next day.
+# - A new Chromium restarts the kiosk (about 10 seconds). A new kernel restarts the Pi (about a minute), and so does a
+#   library (libc, OpenSSL) that something running still has the old copy of: Debian doesn't ask for that itself. Only from 1 to 4 in the afternoon by the Pi's own clock: at night a bedside clock would light up the
+#   room, and alarms are mostly in the morning. And only when the screen wasn't in use in the last 30 minutes (a sound,
+#   a live session) and no module is busy. Otherwise it waits for the next day, or for the Pi to be switched off and on.
+# KYLE_OS_UPDATES=off in /etc/kyle-screen.conf turns it off, for a Pi whose owner looks after the system.
+set -euo pipefail
+DM=${KYLE_DEVICE_MODULE:-/usr/local/bin/device-module}
+CONF=${KYLE_CONF:-/etc/kyle-screen.conf}
+RUN=${KYLE_RUN:-/run}   # both notes below go with a reboot, which does what they ask
+REBOOT=$RUN/reboot-required KIOSK=$RUN/kyle-kiosk-restart-required
+PROC=${KYLE_PROC:-/proc}
+IN_USE=${KYLE_IN_USE:-/var/cache/kyle-pi-helper/in-use}   # touched by kyle-pi-helper
+say() { echo "kyle-os-update: $*"; }
+
+# Whether a module is busy. One that can't be asked isn't a reason to stop patching.
+busy() { local b; b=$("$DM" busy 2>/dev/null) || return 1; [ -n "$b" ] || return 1; say "$b is busy; $1 waits"; }
+in_use() { [ -n "$(find "$IN_USE" -mmin -30 2>/dev/null)" ] || return 1; say "the screen is in use; $1 waits"; }
+chromium_version() { dpkg-query -W -f '${Version}' chromium 2>/dev/null || true; }
+
+# What still runs from a package's file that was replaced since. Chromium's own are the kiosk's restart, not the Pi's.
+replaced() {
+  { grep -hsE ' /usr/(lib|libexec|bin|sbin)/.* \(deleted\)$' "$PROC"/[0-9]*/maps || true; } \
+    | sed 's/^[^/]*//; s/ (deleted)$//; /^\/usr\/lib\/chromium\//d' | sort -u
+}
+
+# Take what was installed into use, when that disturbs nobody.
+restart() {
+  local old; old=$(replaced)
+  [ -e "$REBOOT" ] || [ -e "$KIOSK" ] || [ -n "$old" ] || return 0
+  if [ -n "$old" ]; then say "still running from before an update: $(echo "$old" | sed 's|.*/||' | tr '\n' ' ')"; fi
+  local hour; hour=$(date +%-H)
+  if [ "$hour" -lt 13 ] || [ "$hour" -ge 16 ]; then say "a restart is needed; it waits for the afternoon"; return 0; fi
+  if busy "the restart" || in_use "the restart"; then return 0; fi
+  if [ -e "$REBOOT" ] || [ -n "$old" ]; then say "restarting the Pi"; systemctl reboot
+  else say "restarting the kiosk"; rm -f "$KIOSK"; systemctl try-restart kyle-screen; fi
+}
+
+main() {
+  if [ "$(sed -n 's/^KYLE_OS_UPDATES=//p' "$CONF" 2>/dev/null | tail -n 1)" = off ]; then say "turned off"; return 0; fi
+  if busy "the update"; then return 0; fi
+  local was now rc=0
+  was=$(chromium_version)
+  export DEBIAN_FRONTEND=noninteractive
+  dpkg --configure -a || true  # a power cut during the last one
+  # What fails doesn't keep what worked, today or before, from being taken into use.
+  { apt-get -q -o DPkg::Lock::Timeout=600 update && unattended-upgrade -v; } || rc=$?
+  now=$(chromium_version)
+  if [ "$was" != "$now" ]; then say "Chromium $was -> $now"; touch "$KIOSK"; fi
+  restart
+  [ $rc = 0 ] && say "done" || say "something failed ($rc); trying again tomorrow"
+  return $rc
+}
+
+main "$@"

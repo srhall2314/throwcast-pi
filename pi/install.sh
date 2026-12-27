@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # Packages the client needs. Only installs what's missing, so an update without new ones stays offline from apt.
-PKGS="cage chromium fonts-inter grim seatd alsa-utils ddcutil curl openssh-client python3 espeak-ng v4l-utils python3-venv python3-numpy python3-opencv opencv-data bzip2"
+PKGS="cage wlr-randr chromium fonts-inter grim seatd alsa-utils ddcutil curl openssh-client python3 espeak-ng v4l-utils python3-venv python3-numpy python3-opencv opencv-data bzip2 unattended-upgrades iw tzdata"
 missing=$(for p in $PKGS; do dpkg -s "$p" >/dev/null 2>&1 || echo "$p"; done)
 if [ -n "$missing" ]; then
   apt-get update
@@ -13,6 +13,14 @@ if [ -n "$missing" ]; then
 fi
 # ddcutil (screen.sleep dims the monitor over DDC/CI) needs the i2c-dev module at boot.
 echo i2c-dev > /etc/modules-load.d/i2c-dev.conf
+# Memory limits for sandbox jobs (the slicer's MemoryMax): Raspberry Pi kernels boot with the memory cgroup off, so
+# systemd can't enforce a cap without these. Takes effect at the next reboot; this never reboots (a print may be running).
+for CMDLINE in /boot/firmware/cmdline.txt /boot/cmdline.txt; do
+  if [ -f "$CMDLINE" ]; then
+    grep -qw cgroup_enable=memory "$CMDLINE" || sed -i '1 s/$/ cgroup_enable=memory cgroup_memory=1/' "$CMDLINE"
+    break
+  fi
+done
 
 # Users (0.15, review A1). Nothing of the screen runs as pi (the admin login, with sudo) or as root but kyle-pi-root:
 # - kyle: the kiosk (Chromium under cage). No sudo, no password, no shell, no SSH.
@@ -47,14 +55,14 @@ install -m 755 kyle-pi-helper.py /usr/local/bin/kyle-pi-helper
 install -m 755 kyle-pi-root.py /usr/local/bin/kyle-pi-root
 install -m 755 device-module /usr/local/bin/device-module
 install -m 755 kyle-pi-feeds.py /usr/local/bin/kyle-pi-feeds
-install -m 755 kyle-update /usr/local/bin/kyle-update
-install -m 644 kyle-screen.service kyle-pi-helper.service kyle-pi-root.service device-module@.service kyle-update.service kyle-update.timer /etc/systemd/system/
+install -m 755 kyle-update kyle-os-update /usr/local/bin/
+install -m 644 kyle-screen.service kyle-pi-helper.service kyle-pi-root.service device-module@.service kyle-update.service kyle-update.timer kyle-os-update.service kyle-os-update.timer /etc/systemd/system/
 install -d /usr/local/share/kyle-pi
 install -m 644 VERSION allowed_signers /usr/local/share/kyle-pi/
 # The module key's public half (our signed device modules); a build without it installs no catalog modules.
 [ -f module_signers ] && install -m 644 module_signers /usr/local/share/kyle-pi/
 # The helper's loader and what modules use (device_module: the socket and manifest; device_buffer: job history).
-install -m 644 device_module.py device_buffer.py module_host.py kyle_ipc.py wifi.html /usr/local/share/kyle-pi/
+install -m 644 device_module.py device_buffer.py module_host.py kyle_ipc.py wifi.html settings.html /usr/local/share/kyle-pi/
 # No mouse pointer on the screen: a cursor theme of transparent pixels, which kyle-kiosk gives cage and Chromium
 # (KYLE_CURSOR=show in /etc/kyle-screen.conf brings the pointer back, for a Pi driven with an air mouse).
 python3 kyle-blank-cursors.py /usr/local/share/kyle-pi/cursors/default
@@ -72,6 +80,11 @@ else
   fi
 fi
 install -m 644 kyle-screen.conf /usr/local/share/kyle-pi/kyle-screen.conf
+
+# System and browser updates (0.22): what kyle-os-update installs each day. A Pi whose owner turned that off
+# (KYLE_OS_UPDATES=off) keeps its own apt settings.
+if grep -qx 'KYLE_OS_UPDATES=off' /etc/kyle-screen.conf; then rm -f /etc/apt/apt.conf.d/52kyle-os-update
+else install -m 644 kyle-os-update.apt.conf /etc/apt/apt.conf.d/52kyle-os-update; fi
 
 # State (0.15): one folder per service, each its own user's alone (systemd's StateDirectory keeps the owners right).
 #   screen/   kyle-helper: source keys (keys.json), app stores, caches, brightness, Inbox notices waiting to send
@@ -158,8 +171,8 @@ MODELS_URL=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
 # The webcam's mic and camera: kyle-helper reads them (groups audio and video, in its unit).
 
 systemctl daemon-reload
-systemctl enable seatd kyle-screen kyle-pi-root kyle-pi-helper kyle-update.timer
-systemctl start kyle-update.timer
+systemctl enable seatd kyle-screen kyle-pi-root kyle-pi-helper kyle-update.timer kyle-os-update.timer
+systemctl start kyle-update.timer kyle-os-update.timer
 # A running screen picks up the new version now; a new Pi starts at its reboot. Device modules keep running (a print
 # goes on); each picks up a new device_module.py at its own next start.
 if [ -n "$FIRST" ] || systemctl is-active --quiet kyle-screen; then

@@ -1,5 +1,5 @@
 """Tests for kyle-pi-root (0.15; before, kyle-pi-helper)'s restart, reset and Wi-Fi (0.13). Run: python3 -m unittest discover pi/test"""
-import importlib.machinery, importlib.util, os, subprocess, tempfile, unittest
+import importlib.machinery, importlib.util, os, subprocess, tempfile, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault('KYLE_PI_STATE', tempfile.mkdtemp())
@@ -164,6 +164,54 @@ class Wifi(unittest.TestCase):
         w = h.Wifi(run)
         self.assertEqual(w.status(), {'ssid': 'Home:Net', 'signal': 82})
 
+    def country(self, line, run=None):
+        d = tempfile.mkdtemp()
+        self.cmdline = os.path.join(d, 'cmdline.txt')
+        with open(self.cmdline, 'w') as f:
+            f.write(line)
+        with open(os.path.join(d, 'iso'), 'w') as f:
+            f.write('# comment\nUS\tUnited States\nGB\tBritain (UK)\nDE\tGermany\n')
+        return h.Wifi(run or Run(), countries=os.path.join(d, 'iso'), cmdlines=(os.path.join(d, 'none'), self.cmdline))
+
+    def line(self):
+        with open(self.cmdline) as f:
+            return f.read()
+
+    def test_country_reads_without_changing(self):
+        run = Run()
+        w = self.country('console=tty1 root=PARTUUID=1-02 cfg80211.ieee80211_regdom=US cfg80211.ieee80211_regdom=DE\n', run)
+        before = self.line()
+        v = w.run('country', {})
+        self.assertEqual(v['country'], 'DE')  # the last one counts, as for the kernel
+        self.assertEqual([c['code'] for c in v['countries']], ['GB', 'DE', 'US'])
+        self.assertEqual((self.line(), run.calls), (before, []))
+
+    def test_country_is_set_now_and_for_later_starts(self):
+        run = Run()
+        w = self.country('console=tty1 root=PARTUUID=1-02 cfg80211.ieee80211_regdom=US rootwait\n', run)
+        self.assertEqual(w.country({'country': 'GB'})['country'], 'GB')
+        self.assertEqual(self.line(), 'console=tty1 root=PARTUUID=1-02 rootwait cfg80211.ieee80211_regdom=GB\n')
+        self.assertEqual(run.calls[0][0], ['iw', 'reg', 'set', 'GB'])
+        self.assertEqual(os.listdir(os.path.dirname(self.cmdline)).count('cmdline.txt.tmp'), 0)
+
+    def test_country_refuses_what_isnt_one(self):
+        w = self.country('root=x\n')
+        for bad in ('XX', 'gb', '', 'GB init=/bin/sh', 5, ['GB']):
+            with self.assertRaises(h.AppError):
+                w.country({'country': bad})
+        self.assertEqual(self.line(), 'root=x\n')
+
+    def test_country_leaves_an_odd_cmdline_alone(self):
+        w = self.country('')
+        with self.assertRaises(h.AppError):
+            w.country({'country': 'GB'})
+        self.assertEqual(self.line(), '')
+
+    def test_country_is_kept_when_iw_fails(self):
+        w = self.country('root=x\n', Run({'iw reg set': (1, '', 'no')}))
+        self.assertEqual(w.country({'country': 'GB'})['country'], 'GB')
+        self.assertIn('regdom=GB', self.line())
+
     def test_no_nmcli(self):
         def missing(cmd, **k):
             raise FileNotFoundError
@@ -185,6 +233,54 @@ class ScreenSide(unittest.TestCase):
     def test_page_url(self):
         self.assertTrue(helper.wifi_page_url().startswith('file:///'))
         self.assertTrue(helper.wifi_page_url(True).endswith('?offline=1'))
+        self.assertTrue(helper.wifi_page_url(True, first=True).endswith('?offline=1&first=1'))
+        self.assertNotIn('first', helper.wifi_page_url(False, first=True))
+        self.assertTrue(helper.wifi_page_url(rotate=True, back=True).endswith('wifi.html?rotate=1&back=settings'))
+        self.assertTrue(helper.wifi_page_url(back=True).endswith('wifi.html?back=settings'))
+        self.assertTrue(helper.wifi_page_url().endswith('wifi.html'))
+
+    def test_rotate_by_hand_goes_back_unless_kept(self):
+        now, saved = [90], []
+        def ask(op, a, timeout=0):
+            self.assertEqual(op, 'display.turn')
+            was = now[0]
+            if a.get('degrees') is not None:
+                now[0] = a['degrees']
+            if a.get('save'):
+                saved.append(now[0])
+            return {'degrees': now[0], 'was': was}
+        r = helper.Rotate(ask)
+        self.assertEqual(r.run('turn'), {'degrees': 180, 'seconds': r.BACK_AFTER})
+        r.run('turn')
+        self.assertEqual((now[0], saved), (270, []))
+        r.run('back')
+        self.assertEqual((now[0], saved, r.timer), (90, [], None))
+        r.run('turn'); r.run('turn'); r.run('turn')
+        r.run('keep')
+        self.assertEqual((now[0], saved, r.timer), (0, [0], None))
+        r.BACK_AFTER = 0.05
+        r.run('turn'); r.run('turn')
+        time.sleep(0.4)
+        self.assertEqual((now[0], saved), (0, [0]))
+        r.BACK_AFTER = 20
+        r.run('turn')
+        self.assertEqual(r.set(270)['degrees'], 270)  # the owner's AI: saved at once, and nothing turns it back
+        self.assertEqual((saved, r.timer, r.was), ([0, 270], None, None))
+        self.assertTrue(helper.wifi_page_url(rotate=True).endswith('wifi.html?rotate=1'))
+
+    def test_no_network_means_a_short_wait(self):
+        route = 'Iface\tDestination\tGateway\nwlan0\t00000000\t0104A8C0\nwlan0\t0004A8C0\t00000000\n'
+        self.assertFalse(helper.no_network(lambda: route))
+        self.assertTrue(helper.no_network(lambda: 'Iface\tDestination\tGateway\n'))
+
+    def test_first_start_until_the_screen_has_shown(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        old, helper.BEEN_ONLINE = helper.BEEN_ONLINE, os.path.join(d, 'been-online')
+        self.addCleanup(setattr, helper, 'BEEN_ONLINE', old)
+        self.assertTrue(helper.first_start())
+        helper.mark_online()
+        self.assertFalse(helper.first_start())
 
     def test_wifi_goes_to_root_and_adds_online(self):
         asked = []

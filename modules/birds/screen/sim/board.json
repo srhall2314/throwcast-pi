@@ -1,0 +1,10 @@
+{ "board": { "id": "status-birds", "name": "birds", "values": {
+  "status": { "job": "1-x", "title": "First today", "phase": "running", "state": "Carolina Wren", "lines": [
+    { "label": "Scientific name", "value": "Thryothorus ludovicianus" }, { "label": "Sounds like it", "value": "88%" }, { "label": "Today", "value": "1 visit, 7 species" }] },
+  "reading": { "species_today": 7, "visits_today": 9, "last": "Carolina Wren", "today": [
+    { "name": "Carolina Wren", "scientific": "Thryothorus ludovicianus", "visits": 1, "last": 1 },
+    { "name": "Hermit Thrush", "scientific": "Catharus guttatus", "visits": 1, "last": 1 },
+    { "name": "Downy Woodpecker", "scientific": "Dryobates pubescens", "visits": 2, "last": 1 },
+    { "name": "Cedar Waxwing", "scientific": "Bombycilla cedrorum", "visits": 1, "last": 1 },
+    { "name": "Blue Jay", "scientific": "Cyanocitta cristata", "visits": 1, "last": 1 },
+    { "name": "American Robin", "scientific": "Turdus migratorius", "visits": 1, "last": 1 }] } } }, "notes": [], "records": [], "tasks": [] }

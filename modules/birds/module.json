@@ -1,0 +1,28 @@
+{
+  "contract": 1,
+  "name": "birds",
+  "version": "0.6.0",
+  "title": "Bird listener (USB mic, BirdNET 3.0 models)",
+  "about": "Listens to a USB mic and names the birds it hears, on the Pi: what sang, when and how sure. No sound is kept or sent.",
+  "instructions": "It listens all the time by itself; you start nothing. birds.status says whether it is listening, the mic, the last bird and today's count. birds.heard gives the birds of a day, each with its times and best score.\n\nWhen a bird sings, the screen shows it over the board for about a minute, with no AI involved. The same species doesn't interrupt again for a while (birds.status gives the minutes). birds.settings changes both times and how sure it has to be; the screen's own Settings page has the same three. status.view with module birds changes that: takeover, rotation or off, or one of the owner's own apps to draw it.\n\nNames are a model's guess, not a sighting: score is 0 to 1, and a high score can still be wrong. Say \"it sounded like\", and don't report one to a bird database for the owner without asking. Which species it considers comes from where the mic is: set it with birds.place, from the town the owner tells you, never a full address. Without a place it considers every bird in the world and is wrong more often, and status says so.\n\nSound goes from the mic to the model in memory and is dropped. The module has no network. The birds stream sends the last bird and today's list in a live session.",
+  "author": "Throwcast",
+  "license": "MIT",
+  "run": ["python3", "main.py"],
+  "detect": "always",
+  "needs": { "groups": ["audio"], "network": "none" },
+  "packages": ["alsa-utils", "python3-numpy"],
+  "settings": [
+    {"type": "choice", "key": "show_s", "label": "Show a bird for", "choices": [{"value": 30, "label": "30 s"}, {"value": 60, "label": "1 min"}, {"value": 300, "label": "5 min"}]},
+    {"type": "choice", "key": "quiet_min", "label": "Repeat after", "choices": [{"value": 5, "label": "5 min"}, {"value": 10, "label": "10 min"}, {"value": 30, "label": "30 min"}]},
+    {"type": "choice", "key": "how_sure", "label": "How sure", "choices": [{"value": "relaxed", "label": "Relaxed"}, {"value": "normal", "label": "Normal"}, {"value": "strict", "label": "Strict"}]}
+  ],
+  "files": [
+    {"name": "onnxruntime.whl", "url": "https://files.pythonhosted.org/packages/96/c7/26be6be3ebe42597a521645a7bb18701ce0716af87af0cd2c9281d2e84a5/onnxruntime-1.32.0-cp313-cp313-manylinux_2_28_aarch64.whl", "bytes": 23195811, "sha256": "54d02baff2df38777b4c3cc7af326406fe8b8a48f54720f4c446d2d327920a79", "license": "MIT"},
+    {"name": "acoustic.onnx", "url": "https://zenodo.org/api/records/24162518/files/BirdNET+_V3.0_Global_12K_FP16_pruned.onnx/content", "bytes": 71939197, "sha256": "93ff6519683a1a9197cb3e6f931255b43f5c612212225adeeb810ec06ce9b67e", "license": "Apache-2.0"},
+    {"name": "labels.csv", "url": "https://zenodo.org/api/records/24162518/files/BirdNET+_V3.0_Global_12K_Labels.csv/content", "bytes": 8007144, "sha256": "88d976477fac81127ac8ac4c215c37749d0a6537944112ea606d321317cb7640", "license": "Apache-2.0"},
+    {"name": "LICENSE.txt", "url": "https://zenodo.org/api/records/24162518/files/MODEL_LICENSE.txt/content", "bytes": 11778, "sha256": "05632449b3590d7a7470b7d0943aaa3545429b721da4f718c9e154aa6e394fb8", "license": "Apache-2.0"},
+    {"name": "geo.onnx", "url": "https://github.com/birdnet-team/geomodel/releases/download/v4.0/BirdNET%2B_Geomodel_V4.0_Global_17K_INT8.onnx", "bytes": 9891358, "sha256": "2fb2e30c276dbc67015d1b89e2daf8726525a3bc834ee9d641650846e15b6641", "license": "Apache-2.0"},
+    {"name": "geo-labels.txt", "url": "https://github.com/birdnet-team/geomodel/releases/download/v4.0/BirdNET%2B_Geomodel_V4.0_Global_17K_Labels.txt", "bytes": 851671, "sha256": "d29ac5169565bc26c89ec406bc969937622f0e41500ef9a40b959a1ec5e83615", "license": "Apache-2.0"},
+    {"name": "GEO-LICENSE.md", "url": "https://github.com/birdnet-team/geomodel/releases/download/v4.0/LICENSE-MODELS.md", "bytes": 11948, "sha256": "c61a126ce3b9005b3ec0a74bd921f31214f0bec564f9067305d59e7c007796ca", "license": "Apache-2.0"}
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "kyle_app": 1,
+  "id": "bird-clock",
+  "name": "Bird clock",
+  "version": "0.3.2",
+  "description": "The last 24 hours as a clock: sunrise, sunset, and when the birds module heard birds, from its log on a board of yours.",
+  "design": { "width": 1024, "height": 600 },
+  "inputs": ["touch", "remote", "none"],
+  "taps": true,
+  "domains": ["img.trykyle.com", "fonts.gstatic.com"],
+  "capabilities": {
+    "store": {},
+    "source": {
+      "bird_log": { "hosts": ["artifact.instantcontext.ai"], "auth": { "in": "header", "name": "Authorization", "prefix": "Bearer " }, "ttl": 120, "rate": "60/hour" },
+      "bird_pictures": { "hosts": ["artifact.instantcontext.ai"], "auth": { "in": "header", "name": "Authorization", "prefix": "Bearer " }, "ttl": 600, "rate": "60/hour" }
+    }
+  }
+}

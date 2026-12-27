@@ -17,6 +17,7 @@ MODULES = tempfile.mkdtemp()
 os.environ['DEVICE_MODULES_DIR'] = MODULES
 os.environ['DEVICE_SANDBOX_DIR'] = tempfile.mkdtemp()
 os.environ['DEVICE_UNIT_DIR'] = tempfile.mkdtemp()
+os.environ['DEVICE_MODULES_STATE'] = tempfile.mkdtemp()
 r = load('root_modules', 'kyle-pi-root.py')
 SLICER = os.path.join(tempfile.mkdtemp(), 'prusa-slicer')
 open(SLICER, 'w').write('#!/bin/sh\n')
@@ -63,6 +64,37 @@ class WhoMayAsk(unittest.TestCase):
         self.assertIsNone(r.module_of('dm-../x'))
 
 
+class Turn(unittest.TestCase):
+    LIST = 'DSI-1 "Pi panel"\n  Enabled: yes\n  Modes:\n    720x1280 px, 60.0 Hz (preferred, current)\n  Transform: 90\nHDMI-A-1 "TV"\n  Enabled: no\n'
+
+    def turn(self, *a, **k):
+        sent = []
+        v = r.turn_display(*a, wlr=lambda args: sent.append(args) or self.LIST, touch=lambda d: sent.append(['touch', d]), **k)
+        return v, sent[1:]
+
+    def test_turns_only_whats_on_and_saves_when_asked(self):
+        self.assertEqual(self.turn(), ({'degrees': 90}, []))
+        self.assertEqual(self.turn(270.0), ({'degrees': 270, 'was': 90}, [['--output', 'DSI-1', '--transform', '270'], ['touch', 270]]))
+        self.assertEqual(self.turn(90)[1], [])
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, 'conf')
+            with open(conf, 'w') as f:
+                f.write('KYLE_SCREEN_URL=https://x\n# KYLE_ROTATE=90, 180 or 270\nKYLE_ROTATE=90\nKYLE_CURSOR=show\n')
+            self.assertEqual(self.turn(0, save=True, conf=conf)[1], [['--output', 'DSI-1', '--transform', 'normal'], ['touch', 0]])
+            with open(conf) as f:
+                self.assertEqual(f.read(), 'KYLE_SCREEN_URL=https://x\n# KYLE_ROTATE=90, 180 or 270\nKYLE_CURSOR=show\nKYLE_ROTATE=0\n')
+            self.assertEqual((os.stat(conf).st_mode & 0o777, os.listdir(d)), (0o644, ['conf']))
+
+    def test_refused(self):
+        for bad in (45, True, '90', -90):
+            with self.assertRaises(r.AppError):
+                self.turn(bad)
+        with self.assertRaises(r.AppError):
+            r.turn_display(90, wlr=lambda a: 'DSI-1 "x"\n  Enabled: no\n', touch=lambda d: None)
+        with self.assertRaises(r.AppError):
+            r.handle({'op': 'display.turn', 'args': {'degrees': 0}}, [], 'dm-printer')
+
+
 class StartStop(unittest.TestCase):
     def run_(self, missing=()):
         calls = []
@@ -85,6 +117,18 @@ class StartStop(unittest.TestCase):
         self.assertIn('PrivateNetwork=yes', conf)
         self.assertEqual(calls[-1], ['systemctl', 'start', 'device-module@printer'])
 
+    def test_no_network_lets_a_module_reach_this_pi_itself(self):
+        # Finding 5 of the Dec 24 review: the kiosk's debugging port is on 127.0.0.1.
+        import ipaddress
+        for net in ('lan', 'internet'):
+            conf = r.unit_dropin({'needs': {'groups': [], 'network': net}})
+            rules = {k: v.split() for k, _, v in (l.partition('=') for l in conf.splitlines()) if k.startswith('IPAddress')}
+            allow = [x for x in rules.get('IPAddressAllow', []) if x[0].isdigit()]
+            self.assertNotIn('localhost', rules.get('IPAddressAllow', []))
+            self.assertFalse(any(ipaddress.ip_address('127.0.0.1') in ipaddress.ip_network(x) for x in allow), net)
+            self.assertTrue({'any', '127.0.0.1'} & set(rules['IPAddressDeny']), net)
+            self.assertTrue({'any', '::1'} & set(rules['IPAddressDeny']), net)
+
     def test_missing_packages_install_first(self):
         module('slicey', packages=['prusa-slicer'])
         run, calls = self.run_(missing={'prusa-slicer'})
@@ -104,6 +148,139 @@ class StartStop(unittest.TestCase):
                 r.module_start(n, run=run)
         with self.assertRaises(r.AppError):
             r.module_stop('a/b', run=run)
+
+
+class AddRemove(unittest.TestCase):
+    def test_add_runs_as_its_own_unit_remove_says_why_not(self):
+        calls = []
+        def run(cmd, **k):
+            calls.append(cmd)
+            if cmd[-2:] == ['remove', 'printer']:
+                return subprocess.CompletedProcess(cmd, 1, 'device-module: printer is busy; try again when it\'s done\n', '')
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        self.assertEqual(r.module_add('birds', run=run), {'state': 'adding'})
+        self.assertEqual(calls[-1][0], 'systemd-run')
+        self.assertEqual(calls[-1][-2:], ['add', 'birds'])
+        self.assertEqual(r.module_remove('birds', run=run), {'state': 'removed'})
+        with self.assertRaises(r.AppError) as e:
+            r.module_remove('printer', run=run)
+        self.assertIn('busy', str(e.exception))
+        for bad in ('../x', '', None, 'a b'):
+            with self.assertRaises(r.AppError):
+                r.module_add(bad, run=run)
+
+    def test_only_the_screen_helper_may_ask(self):
+        with self.assertRaises(r.AppError) as e:
+            r.handle({'op': 'modules.add', 'args': {'name': 'birds'}}, [], 'dm-printer')
+        self.assertEqual(e.exception.code, 'not_allowed')
+
+
+class Files(unittest.TestCase):
+    """A module's files (module.json "files"): fetched by a curl unit, checked by size and SHA-256, then started."""
+    GOOD = b'model weights\n'
+
+    def setUp(self):
+        import hashlib
+        self.name = 'filey' + str(len(r.FILES_FAILED)) + str(int(time.time() * 1000) % 100000)
+        self.sha = hashlib.sha256(self.GOOD).hexdigest()
+        module(self.name, files=[{'name': 'm.onnx', 'url': 'https://example.org/m.onnx', 'bytes': len(self.GOOD), 'sha256': self.sha}])
+
+    def fake(self, body):
+        calls = []
+        def run(cmd, **k):
+            calls.append(cmd)
+            if cmd[0] == 'systemd-run' and '/usr/bin/curl' in cmd:
+                open(cmd[cmd.index('-o') + 1], 'wb').write(body)
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        return run, calls
+
+    def wait_for(self, calls, cmd):
+        for _ in range(100):
+            if cmd in calls or not self.name in r.INSTALLING:
+                break
+            time.sleep(0.02)
+        time.sleep(0.05)
+
+    def test_first_module_makes_a_shared_folder_modules_can_enter(self):
+        # A new Pi: no /var/lib/device-modules yet, and the service's umask is 0077.
+        import shutil
+        shutil.rmtree(r.MODULES_STATE, ignore_errors=True)
+        old = os.umask(0o077)
+        try:
+            r.fetch_files(self.name, [], run=self.fake(self.GOOD)[0])
+        finally:
+            os.umask(old)
+        self.assertEqual(os.stat(r.MODULES_STATE).st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(os.path.join(r.MODULES_STATE, self.name)).st_mode & 0o777, 0o700)
+
+    def test_fetched_checked_then_started(self):
+        run, calls = self.fake(self.GOOD)
+        self.assertEqual(r.module_start(self.name, run=run), {'state': 'installing'})
+        start = ['systemctl', 'start', f'device-module@{self.name}']
+        self.wait_for(calls, start)
+        self.assertIn(start, calls)
+        path = os.path.join(r.files_dir(self.name), 'm.onnx')
+        self.assertEqual(open(path, 'rb').read(), self.GOOD)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
+        curl = next(c for c in calls if '/usr/bin/curl' in c)
+        self.assertEqual(curl[-2:], ['--', 'https://example.org/m.onnx'])
+        self.assertIn(f'ReadWritePaths={r.files_dir(self.name)}', curl)
+        # Here at its size: started at once, nothing fetched.
+        run2, calls2 = self.fake(b'')
+        self.assertEqual(r.module_start(self.name, run=run2), {'state': 'started'})
+        self.assertFalse(any('/usr/bin/curl' in c for c in calls2))
+        # Damaged at the same size: fetched again.
+        open(path, 'wb').write(b'model weightz\n')
+        run3, calls3 = self.fake(self.GOOD)
+        self.assertEqual(r.module_start(self.name, run=run3), {'state': 'installing'})
+        self.wait_for(calls3, start)
+        self.assertEqual(open(path, 'rb').read(), self.GOOD)
+
+    def test_a_wrong_file_is_never_used_or_started(self):
+        run, calls = self.fake(b'model weightz\n')   # same size, other bytes
+        self.assertEqual(r.module_start(self.name, run=run), {'state': 'installing'})
+        start = ['systemctl', 'start', f'device-module@{self.name}']
+        self.wait_for(calls, start)
+        self.assertNotIn(start, calls)
+        self.assertEqual(os.listdir(r.files_dir(self.name)), [])
+        # Not fetched again for an hour.
+        run2, calls2 = self.fake(self.GOOD)
+        self.assertEqual(r.module_start(self.name, run=run2), {'state': 'files_failed'})
+        self.assertFalse(any('/usr/bin/curl' in c for c in calls2))
+
+    def test_an_optional_file_never_holds_the_module_up(self):
+        module(self.name, files=[{'name': 'birds.wav', 'url': 'https://example.org/b', 'bytes': len(self.GOOD), 'sha256': self.sha, 'optional': True}])
+        bodies = [b'nothing', self.GOOD]
+        calls = []
+        def run(cmd, **k):
+            calls.append(cmd)
+            if '/usr/bin/curl' in cmd:
+                open(cmd[cmd.index('-o') + 1], 'wb').write(bodies.pop(0))
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        was = r.fetch_optional.__defaults__
+        self.addCleanup(setattr, r.fetch_optional, '__defaults__', was)
+        r.fetch_optional.__defaults__ = (was[0], lambda s: None, was[2])
+        self.assertEqual(r.module_start(self.name, run=run), {'state': 'started'})
+        path = os.path.join(r.files_dir(self.name), 'birds.wav')
+        for _ in range(100):
+            if os.path.exists(path):
+                break
+            time.sleep(0.02)
+        self.assertEqual(open(path, 'rb').read(), self.GOOD)
+        self.assertEqual(len([c for c in calls if '/usr/bin/curl' in c]), 2)  # the first was wrong, so once more
+
+    def test_bad_files_are_refused_in_the_manifest(self):
+        dm = r.device_module
+        for files in ([{'name': '../x', 'url': 'https://a/b', 'bytes': 1, 'sha256': self.sha}],
+                      [{'name': 'x', 'url': 'http://a/b', 'bytes': 1, 'sha256': self.sha}],
+                      [{'name': 'x', 'url': 'https://a/b', 'bytes': 0, 'sha256': self.sha}],
+                      [{'name': 'x', 'url': 'https://a/b', 'bytes': 1, 'sha256': 'nope'}],
+                      [{'name': 'x', 'url': 'https://a/b c', 'bytes': 1, 'sha256': self.sha}],
+                      [{'name': 'x', 'url': 'https://a/b', 'bytes': 1, 'sha256': self.sha}] * 2,
+                      {'name': 'x'}):
+            d = module('badfiles', files=files)
+            with self.assertRaises(dm.ManifestError, msg=str(files)):
+                dm.read_manifest(d)
 
 
 class Sandbox(unittest.TestCase):

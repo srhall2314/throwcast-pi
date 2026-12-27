@@ -1,0 +1,48 @@
+{
+  "kyle_app": 1,
+  "id": "birds",
+  "name": "Birds",
+  "version": "0.1.3",
+  "description": "The bird singing now, as Audubon painted it, on paper tinted by the weather. The birds module's status view.",
+  "design": {
+    "width": 1024,
+    "height": 600
+  },
+  "inputs": [
+    "touch",
+    "remote",
+    "none"
+  ],
+  "domains": [
+    "img.trykyle.com",
+    "fonts.gstatic.com"
+  ],
+  "capabilities": {
+    "board": {},
+    "source": {
+      "weather": {
+        "hosts": [
+          "api.openweathermap.org"
+        ],
+        "auth": {
+          "in": "query",
+          "name": "appid"
+        },
+        "ttl": 600,
+        "rate": "60/hour"
+      },
+      "bird_pictures": {
+        "hosts": [
+          "artifact.instantcontext.ai"
+        ],
+        "auth": {
+          "in": "header",
+          "name": "Authorization",
+          "prefix": "Bearer "
+        },
+        "ttl": 600,
+        "rate": "60/hour"
+      }
+    }
+  }
+}

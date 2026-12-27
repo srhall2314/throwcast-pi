@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Birds</title>
+<style>
+* { box-sizing: border-box; margin: 0 }
+html, body { height: 100%; overflow: hidden }
+body { font: 400 2.9vh/1.35 Inter, sans-serif; color: #1f2430; background: #d9e6ea }
+/* The weather is the paper's tint: the plate is multiplied onto it, so its own paper disappears. */
+.sky { position: fixed; inset: 0; opacity: 0; transition: opacity 2s }
+.sky.on { opacity: 1 }
+#sky-clear { background: linear-gradient(165deg, #a9d3ee, #d6eaf2 55%, #f7ecd2) }
+#sky-cloud { background: linear-gradient(165deg, #bcc8d2, #d8dee2 60%, #e9e8e2) }
+#sky-rain  { background: linear-gradient(165deg, #93aabb, #b6c7d1 60%, #ced8db) }
+#sky-storm { background: linear-gradient(165deg, #9a97b8, #bab8cd 60%, #d6d1d6) }
+#sky-snow  { background: linear-gradient(165deg, #d3e2ee, #ebf2f7 60%, #ffffff) }
+#sky-night { background: linear-gradient(165deg, #8193c4, #aab6d8 60%, #d2cfe0) }
+#plate { position: fixed; top: 0; right: 0; bottom: 0; width: 60vw; mix-blend-mode: multiply; opacity: 0; transition: opacity .8s;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 16%), linear-gradient(0deg, transparent, #000 9%, #000 91%, transparent); -webkit-mask-composite: source-in;
+  mask-image: linear-gradient(90deg, transparent, #000 16%), linear-gradient(0deg, transparent, #000 9%, #000 91%, transparent); mask-composite: intersect }
+#plate.on { opacity: 1 }
+/* A wide picture sits below the name, its own top and bottom faded. */
+#plate.wide > * { position: absolute; top: 28%; height: auto;
+  -webkit-mask-image: linear-gradient(0deg, transparent, #000 18%, #000 82%, transparent); mask-image: linear-gradient(0deg, transparent, #000 18%, #000 82%, transparent) }
+#plate > * { width: 100%; height: 100%; object-fit: cover; object-position: 50% 15%; filter: brightness(1.1) contrast(1.06) }
+main { position: fixed; left: 5vw; top: 8vh; bottom: 7vh; width: 42vw; display: flex; flex-direction: column }
+.plain main { width: 90vw }
+#kicker { font-weight: 700; font-size: 2.8vh; color: #8a3b12 }
+h1 { font: 800 11.5vh/1.02 Fraunces, serif; margin: 1.5vh 0 1.2vh; overflow-wrap: break-word }
+h1.long { font-size: 9vh }
+#sci { font-size: 3.4vh; font-style: italic }
+#facts { margin-top: 2.4vh; font-size: 3vh }
+#today { margin-top: auto }
+#today h2 { font: 700 2.6vh/1.4 Inter, sans-serif }
+#today p { font-size: 2.8vh; max-width: 34vw }
+.plain #today p { max-width: none }
+#wx { position: fixed; right: 3vw; bottom: 3.4vh; font-weight: 700; font-size: 3vh; padding: .7vh 1.6vh; border-radius: 1.2vh; background: rgba(255, 255, 255, .62) }
+#wx:empty { display: none }
+</style>
+</head>
+<body class="plain">
+<div class="sky on" id="sky-cloud"></div><div class="sky" id="sky-clear"></div><div class="sky" id="sky-rain"></div>
+<div class="sky" id="sky-storm"></div><div class="sky" id="sky-snow"></div><div class="sky" id="sky-night"></div>
+<div id="plate"></div>
+<main>
+  <div id="kicker"></div><h1 id="name"></h1><div id="sci"></div><div id="facts"></div>
+  <div id="today"><h2></h2><p></p></div>
+</main>
+<div id="wx"></div>
+<script>
+// Two web fonts, fetched because an app this small is easier for an AI to push without font files. The system's own do until then.
+for (const [name, weight, path] of [
+  ['Fraunces', '800', 'fraunces/v40/6NUh8FyLNQOQZAnv9bYEvDiIdE9Ea92uemAk_WBq8U_9v0c2Wa0K7iN7hzFUPJH58njr1a03gg7S2nfgRYIcNxyTCf7T.woff2'],
+  ['Inter', '100 900', 'inter/v21/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa1ZL7.woff2'],
+]) {
+  fetch('https://fonts.gstatic.com/s/' + path).then((r) => r.arrayBuffer())
+    .then((data) => new FontFace(name, data, { weight }).load()).then((f) => document.fonts.add(f)).catch(() => {});
+}
+
+// Data: the birds module's status view (board values: status, the card; reading, the birds stream).
+let pictures = {}, config = {}, source = null, weather = null, shown = '', values = null;
+const $ = (id) => document.getElementById(id);
+
+// The part of a picture that "Crop: left top width height" (percent) names, else all of it.
+function cut(img, crop) {
+  if (!crop) return img;
+  const [x, y, w, h] = crop.map((n, i) => n / 100 * (i % 2 ? img.naturalHeight : img.naturalWidth));
+  const c = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  c.getContext('2d').drawImage(img, x, y, w, h, 0, 0, w, h);
+  return c;
+}
+
+function drawPlate(name, sci) {
+  const { url, crop } = pictures[sci] || pictures[name] || { url: '' };
+  if (shown === sci + url) return;
+  shown = sci + url;
+  const el = $('plate'), mine = shown;
+  el.classList.remove('on');
+  el.textContent = '';
+  document.body.classList.toggle('plain', !url);
+  if (!url) return;
+  const img = new Image();
+  img.alt = '';
+  img.onload = () => {
+    if (shown !== mine) return;
+    const pic = cut(img, crop);
+    el.appendChild(pic);
+    el.classList.toggle('wide', (pic.naturalWidth || pic.width) > (pic.naturalHeight || pic.height) * 1.5);
+    el.classList.add('on');
+  };
+  img.onerror = () => { if (shown === mine) { document.body.classList.add('plain'); shown = ''; } };
+  img.src = url;
+}
+
+// The bird pictures board: one note per bird, titled with its common name, with its picture and a line
+// "Scientific name: ...". A bird without one shows no picture until somebody (an AI's daily task) adds it.
+async function loadPictures() {
+  try {
+    const r = await source('bird_pictures').get('/api/board-read', { query: { limit: 500 } });
+    if (!r.ok) return false;
+    const got = {};
+    for (const n of r.data.notes || []) {
+      const url = (String(n.content).match(/https:\/\/img\.trykyle\.com\/[^\s)"'>]+/) || [])[0];
+      const sci = (String(n.content).match(/Scientific name: *([A-Z][a-z-]+ [a-z-]+)/) || [])[1];
+      if (!url) continue;
+      const crop = (String(n.content).match(/Crop: *([\d.]+)%? +([\d.]+)%? +([\d.]+)%? +([\d.]+)%?/) || []).slice(1).map(Number);
+      got[sci || n.title] = got[n.title] = { url, crop: crop.length ? crop : null };
+    }
+    pictures = got;
+    if (values) draw(values);
+    return true;
+  } catch (e) { return false; /* no key or no network: the pictures it has stay */ }
+}
+
+function draw(v) {
+  values = v;
+  const r = (values && values.reading) || {}, card = values && values.status, today = r.today || [];
+  const line = (label) => ((card && card.lines || []).find((l) => l.label === label) || {}).value;
+  // The card says which bird; the reading adds to it. Between birds: the last one heard.
+  const last = today[0] || {};
+  const name = card ? card.state : last.name || 'Listening';
+  const sci = card ? line('Scientific name') : last.scientific || '';
+  $('kicker').textContent = card ? card.title : last.name ? 'Last heard' : '';
+  $('name').textContent = name;
+  $('name').classList.toggle('long', name.length > 18 || name.split(/[\s-]/).some((x) => x.length > 9));
+  $('sci').textContent = sci || '';
+  const visits = (today.find((b) => b.scientific === sci) || {}).visits;
+  $('facts').textContent = [visits && `Heard ${visits === 1 ? 'once' : visits + ' times'} today`, card && line('Sounds like it') && `${line('Sounds like it')} sure`].filter(Boolean).join(', ');
+  const others = today.filter((b) => b.scientific !== sci).slice(0, 5).map((b) => b.name);
+  $('today').querySelector('h2').textContent = others.length ? `${r.species_today} species today` : '';
+  $('today').querySelector('p').textContent = others.join(', ');
+  drawPlate(name, sci);
+}
+
+function sky(code) {
+  const kind = String(code || '').slice(0, 2), night = String(code || '').slice(2) === 'n';
+  const look = night ? 'night' : ({ '03': 'cloud', '04': 'cloud', '50': 'cloud', '09': 'rain', '10': 'rain', '11': 'storm', '13': 'snow' })[kind] || 'clear';
+  document.querySelectorAll('.sky').forEach((el) => el.classList.toggle('on', el.id === 'sky-' + look));
+}
+
+async function loadWeather() {
+  if (!config.place) return true;
+  try {
+    const w = await weather.get('/data/2.5/weather', { query: { q: config.place, units: config.units || 'metric' } });
+    if (!w.ok) return false;
+    sky(w.data.weather[0].icon);
+    const d = w.data.weather[0].description;
+    $('wx').textContent = `${Math.round(w.data.main.temp)}° ${d}`;
+    return true;
+  } catch (e) { return false; /* the last sky stays */ }
+}
+
+(async function start() {
+  const json = async (f) => { try { return await (await fetch(f)).json(); } catch (e) { return {}; } };
+  config = await json('config.json');
+  const board = await use('board');
+  if (board) {
+    const got = (d) => draw(d && d.board && d.board.values);
+    got(await board.get());
+    board.on(got);
+  }
+  source = await use('source');
+  if (!source) return;
+  weather = source('weather');
+  // A key added just now takes the screen up to a minute to fetch: a load that failed runs again soon.
+  const keep = async (load, minutes) => setTimeout(() => keep(load, minutes), (await load()) ? minutes * 60000 : 70000);
+  keep(loadPictures, 15);
+  keep(loadWeather, 10);
+})();
+</script>
+</body>
+</html>

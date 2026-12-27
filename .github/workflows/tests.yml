@@ -1,0 +1,36 @@
+name: Tests
+on:
+  push:
+    branches: ['**']
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [pi, modules/relay, modules/printer, modules/birds, modules/alarm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.13' }   # the Pi's
+      - run: pip install -q numpy
+      - run: python3 -W ignore -m unittest discover -s ${{ matrix.dir }}/test
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-23' 'build-tools;34.0.0' >/dev/null
+      - run: android/test.sh
+      - run: android/build.sh
+      - uses: actions/upload-artifact@v4   # signed with a throwaway key: for trying, not for updating an installed copy
+        with: { name: android-test-build, path: android/build/kyle-frame.apk, retention-days: 3, if-no-files-found: error }

@@ -1,0 +1,167 @@
+[
+ {
+  "sci": "Catharus guttatus",
+  "name": "Hermit Thrush",
+  "file": "catharus-guttatus.jpg",
+  "artist": "John James Audubon",
+  "plate": 58,
+  "audubon_name": "Hermit Thrush",
+  "source_page": "https://commons.wikimedia.org/wiki/File:58_Hermit_Thrush.jpg",
+  "license": "Public domain",
+  "doubt": null
+ },
+ {
+  "sci": "Thryothorus ludovicianus",
+  "name": "Carolina Wren",
+  "file": "thryothorus-ludovicianus.jpg",
+  "artist": "John James Audubon",
+  "plate": 78,
+  "audubon_name": "Great Carolina Wren",
+  "source_page": "https://commons.wikimedia.org/wiki/File:78_Great_Carolina_Wren.jpg",
+  "license": "Public domain",
+  "doubt": null
+ },
+ {
+  "sci": "Corvus brachyrhynchos",
+  "name": "American Crow",
+  "file": "corvus-brachyrhynchos.jpg",
+  "artist": "John James Audubon",
+  "plate": 156,
+  "audubon_name": "American Crow",
+  "source_page": "https://commons.wikimedia.org/wiki/File:156_American_Crow.jpg",
+  "license": "Public domain",
+  "doubt": null
+ },
+ {
+  "sci": "Dryobates pubescens",
+  "name": "Downy Woodpecker",
+  "file": "dryobates-pubescens.jpg",
+  "artist": "John James Audubon",
+  "plate": 112,
+  "audubon_name": "Downy Woodpecker",
+  "source_page": "https://commons.wikimedia.org/wiki/File:112_Downy_Woodpecker.jpg",
+  "license": "Public domain",
+  "doubt": null
+ },
+ {
+  "sci": "Bombycilla cedrorum",
+  "name": "Cedar Waxwing",
+  "file": "bombycilla-cedrorum.jpg",
+  "artist": "John James Audubon",
+  "plate": 43,
+  "audubon_name": "Cedar Bird",
+  "source_page": "https://commons.wikimedia.org/wiki/File:43_Cedar_Bird.jpg",
+  "license": "Public domain",
+  "doubt": null
+ },
+ {
+  "sci": "Cyanocitta cristata",
+  "name": "Blue Jay",
+  "file": "cyanocitta-cristata.jpg",
+  "artist": "John James Audubon",
+  "plate": 102,
+  "audubon_name": "Blue Jay",
+  "source_page": "https://commons.wikimedia.org/wiki/File:102_Blue_Jay.jpg",
+  "license": "Public domain",
+  "doubt": null
+ },
+ {
+  "sci": "Turdus migratorius",
+  "name": "American Robin",
+  "file": "turdus-migratorius.jpg",
+  "artist": "John James Audubon",
+  "plate": 131,
+  "audubon_name": "American Robin",
+  "source_page": "https://commons.wikimedia.org/wiki/File:131_American_Robin.jpg",
+  "license": "Public domain",
+  "doubt": null
+ },
+ {
+  "sci": "Baeolophus bicolor",
+  "name": "Tufted Titmouse",
+  "file": "baeolophus-bicolor.jpg",
+  "artist": "John James Audubon",
+  "plate": 39,
+  "audubon_name": "Crested Titmouse",
+  "source_page": "https://commons.wikimedia.org/wiki/File:39_Crested_Titmouse.jpg",
+  "license": "Public domain",
+  "doubt": null
+ },
+ {
+  "sci": "Haemorhous mexicanus",
+  "name": "House Finch",
+  "file": "haemorhous-mexicanus.jpg",
+  "artist": "John James Audubon",
+  "plate": 424,
+  "audubon_name": "I. Lazuli Finch - 2. Crimson-necked Bull-Finch - 3. Gray-crowned Linnet - 4. Cow-pen Bird - 5. Evening Grosbeak - 6. Brown Longspur",
+  "source_page": "https://commons.wikimedia.org/wiki/File:424_I._Lazuli_Finch_-_2._Crimson-necked_Bull-Finch_-_3._Gray-crowned_Linnet_-_4._Cow-pen_Bird_-_5._Evening_Grosbeak_-_6._Brown_Longspur.jpg",
+  "license": "Public domain",
+  "doubt": null
+ },
+ {
+  "sci": "Sphyrapicus varius",
+  "name": "Yellow-bellied Sapsucker",
+  "file": "sphyrapicus-varius.jpg",
+  "artist": "John James Audubon",
+  "plate": 190,
+  "audubon_name": "Yellow bellied Woodpecker",
+  "source_page": "https://commons.wikimedia.org/wiki/File:190_Yellow_bellied_Woodpecker.jpg",
+  "license": "Public domain",
+  "doubt": null
+ },
+ {
+  "sci": "Cardinalis cardinalis",
+  "name": "Northern Cardinal",
+  "file": "cardinalis-cardinalis.jpg",
+  "artist": "John James Audubon",
+  "plate": 159,
+  "audubon_name": "Cardinal Grosbeak",
+  "source_page": "https://commons.wikimedia.org/wiki/File:159_Cardinal_Grosbeak.jpg",
+  "license": "Public domain",
+  "doubt": null
+ },
+ {
+  "sci": "Poecile carolinensis",
+  "name": "Carolina Chickadee",
+  "file": "poecile-carolinensis.jpg",
+  "artist": "John James Audubon",
+  "plate": 160,
+  "audubon_name": "Black-capped Titmouse",
+  "source_page": "https://commons.wikimedia.org/wiki/File:160_Black-capped_Titmouse.jpg",
+  "license": "Public domain",
+  "doubt": "Titled Black-capped Titmouse and filed on Commons under Black-capped Chickadee; the two look nearly the same."
+ },
+ {
+  "sci": "Sitta carolinensis",
+  "name": "White-breasted Nuthatch",
+  "file": "sitta-carolinensis.jpg",
+  "artist": "John James Audubon",
+  "plate": 152,
+  "audubon_name": "White-breasted Black-capped Nuthatch",
+  "source_page": "https://commons.wikimedia.org/wiki/File:152_White-breasted_Black-capped_Nuthatch.jpg",
+  "license": "Public domain",
+  "doubt": null
+ },
+ {
+  "sci": "Regulus satrapa",
+  "name": "Golden-crowned Kinglet",
+  "file": "regulus-satrapa.jpg",
+  "artist": "John James Audubon",
+  "plate": 183,
+  "audubon_name": "Goldon-crested-Wren",
+  "source_page": "https://commons.wikimedia.org/wiki/File:183_Goldon-crested-Wren.jpg",
+  "license": "Public domain",
+  "doubt": null
+ },
+ {
+  "sci": "Melanerpes carolinus",
+  "name": "Red-bellied Woodpecker",
+  "file": "melanerpes-carolinus.jpg",
+  "artist": "John James Audubon",
+  "plate": 416,
+  "audubon_name": "I. Hairy Woodpecker - 2. Red-bellied Woodpecker - 3. Red-shafted Woodpecker - 4. Lewis' Woodpecker - 5. Red-breasted Woodpecker",
+  "source_page": "https://commons.wikimedia.org/wiki/File:416_I._Hairy_Woodpecker_-_2._Red-bellied_Woodpecker_-_3._Red-shafted_Woodpecker_-_4._Lewis%27_Woodpecker_-_5._Red-breasted_Woodpecker.jpg",
+  "license": "Public domain",
+  "doubt": null
+ }
+]

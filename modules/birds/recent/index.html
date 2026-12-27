@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Recent birds</title>
+<style>
+* { box-sizing: border-box; margin: 0 }
+html, body { height: 100%; overflow: hidden }
+body { font: 400 3vh/1.35 Inter, sans-serif; color: #2a2620; background: #f4e8cf; display: flex; flex-direction: column; padding: 5vh 4vw 4.5vh }
+header { display: flex; align-items: baseline; gap: 3vw }
+h1 { font: 800 7vh/1.1 Fraunces, serif }
+#count { font-size: 3.4vh }
+ul { list-style: none; padding: 0; margin-top: 3vh; flex: 1; min-height: 0; display: grid; grid-template: 1fr 1fr / 1fr 1fr; gap: 3vh 2.4vw }
+li { min-width: 0; min-height: 0; display: flex; align-items: center; gap: 1.8vw }
+/* Square, as the pictures are cut nearly square. The drawings' own paper is multiplied onto the page's. */
+.pic { height: 100%; aspect-ratio: 1; flex: none; border-radius: 1.6vh; overflow: hidden; background: #fbf3e0; display: flex; align-items: center }
+.pic > * { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 50% 15%; mix-blend-mode: multiply }
+.pic > .wide { height: auto; -webkit-mask-image: linear-gradient(0deg, transparent, #000 15%, #000 85%, transparent); mask-image: linear-gradient(0deg, transparent, #000 15%, #000 85%, transparent) }
+h2 { font: 800 5vh/1.1 Fraunces, serif; margin-bottom: 1.2vh }
+p { font-size: 3vh; color: #5d5342 }
+</style>
+</head>
+<body>
+<header><h1 id="title"></h1><div id="count"></div></header>
+<ul id="birds"></ul>
+<script>
+for (const [name, weight, path] of [
+  ['Fraunces', '800', 'fraunces/v40/6NUh8FyLNQOQZAnv9bYEvDiIdE9Ea92uemAk_WBq8U_9v0c2Wa0K7iN7hzFUPJH58njr1a03gg7S2nfgRYIcNxyTCf7T.woff2'],
+  ['Inter', '100 900', 'inter/v21/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa1ZL7.woff2'],
+]) {
+  fetch('https://fonts.gstatic.com/s/' + path).then((r) => r.arrayBuffer())
+    .then((data) => new FontFace(name, data, { weight }).load()).then((f) => document.fonts.add(f)).catch(() => {});
+}
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, text) => Object.assign(document.createElement(tag), { textContent: text || '' });
+
+// The Birds board: one record per kind of bird per day, { bird, scientific, day, visits, last_heard, heard_at }, where
+// heard_at is "07:40 08:10x3": times heard by 10 minutes of the day. Shown: the last 24 hours, whatever the day, which is
+// today up to now and yesterday from this time on.
+function readLog(records, now) {
+  const iso = (d) => [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-');
+  const today = iso(now), yesterday = iso(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
+  const slot = Math.floor((now.getHours() * 60 + now.getMinutes()) / 10) * 10, got = new Map();
+  const rows = (records || []).map((r) => r.fields).filter((f) => f && f.bird && f.day);
+  for (const f of rows) {
+    if (f.day !== today && f.day !== yesterday) continue;
+    const all = [...String(f.heard_at || '').matchAll(/(\d\d):(\d)0(?:x(\d+))?/g)].map((m) => [m[1] * 60 + m[2] * 10, Number(m[3] || 1)]);
+    const slots = all.filter(([m]) => f.day === today || m > slot);
+    // A row without heard_at only says when the bird was last heard.
+    if (!slots.length && (all.length || !(now - Date.parse(f.last_heard) < 864e5))) continue;
+    const b = got.get(f.scientific || f.bird) || { bird: f.bird, scientific: f.scientific, visits: 0, last_heard: f.last_heard };
+    b.visits += slots.length ? slots.reduce((n, [, k]) => n + k, 0) : f.visits || 1;
+    if (Date.parse(f.last_heard) > Date.parse(b.last_heard)) b.last_heard = f.last_heard;
+    got.set(f.scientific || f.bird, b);
+  }
+  const list = [...got.values()].sort((a, b) => Date.parse(b.last_heard || 0) - Date.parse(a.last_heard || 0));
+  return { any: rows.length > 0, species: list.length, birds: list.slice(0, 4) };
+}
+
+// The bird pictures board: a note per bird, with its picture and a line "Scientific name: ...".
+function readPictures(notes) {
+  const got = {};
+  for (const n of notes || []) {
+    const url = (String(n.content).match(/https:\/\/img\.trykyle\.com\/[^\s)"'>]+/) || [])[0];
+    const sci = (String(n.content).match(/Scientific name: *([A-Z][a-z-]+ [a-z-]+)/) || [])[1];
+    const crop = (String(n.content).match(/Crop: *([\d.]+)%? +([\d.]+)%? +([\d.]+)%? +([\d.]+)%?/) || []).slice(1).map(Number);
+    if (url) got[sci || n.title] = got[n.title] = { url, crop: crop.length ? crop : null };
+  }
+  return got;
+}
+
+// The part of a picture that "Crop: left top width height" (percent) names, else all of it.
+function cut(img, crop) {
+  if (!crop) return img;
+  const [x, y, w, h] = crop.map((n, i) => n / 100 * (i % 2 ? img.naturalHeight : img.naturalWidth));
+  const c = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  c.getContext('2d').drawImage(img, x, y, w, h, 0, 0, w, h);
+  return c;
+}
+
+function draw(data) {
+  const { log, pictures } = data;
+  $('title').textContent = log.species ? 'Recent birds' : 'No birds heard ' + (log.any ? 'lately' : 'yet');
+  $('count').textContent = log.species ? log.species + ' species in the last 24 hours' : '';
+  $('birds').textContent = '';
+  for (const b of log.birds) {
+    const li = el('li'), pic = el('div'), p = pictures[b.scientific] || pictures[b.bird];
+    pic.className = 'pic';
+    if (p) {
+      const img = new Image();
+      img.alt = '';
+      img.onload = () => {
+        const cropped = cut(img, p.crop);
+        cropped.classList.toggle('wide', (cropped.naturalWidth || cropped.width) > (cropped.naturalHeight || cropped.height) * 1.5);
+        pic.appendChild(cropped);
+      };
+      img.src = p.url;
+    }
+    const at = b.last_heard ? new Date(b.last_heard).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
+    const text = el('div');
+    text.append(el('h2', b.bird), el('p', at), el('p', b.visits > 1 ? 'Heard ' + b.visits + ' times' : ''));
+    li.append(pic, text);
+    $('birds').appendChild(li);
+  }
+}
+
+(async function start() {
+  const store = await use('store'), source = await use('source');
+  let last = store && await store.get('last').catch(() => null);
+  if (last) draw(last);
+  const read = async (name, limit) => {
+    try {
+      const r = await source(name).get('/api/board-read', { query: { limit } });
+      return r.ok ? r.data : null;
+    } catch (e) { return null; }
+  };
+  const load = async () => {
+    const [log, pics] = await Promise.all([read('bird_log', 200), read('bird_pictures', 500)]);
+    if (!log) { if (!last) draw({ log: { birds: [] }, pictures: {} }); return; }
+    const all = pics ? readPictures(pics.notes) : (last && last.pictures) || {}, now = readLog(log.records, new Date());
+    const mine = {};
+    for (const b of now.birds) if (all[b.scientific] || all[b.bird]) mine[b.scientific] = all[b.scientific] || all[b.bird];
+    const next = { log: now, pictures: mine };
+    if (JSON.stringify(next) !== JSON.stringify(last)) draw(next);
+    last = next;
+    if (store) store.set('last', next).catch(() => {});
+  };
+  await load();
+  setInterval(load, 5 * 60 * 1000);
+})();
+</script>
+</body>
+</html>

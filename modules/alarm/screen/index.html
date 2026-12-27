@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Alarm</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: #f4f1ea; cursor: none;
+    font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
+  button { font: inherit; font-weight: 600; border: 0; cursor: none; outline: none; color: inherit; background: none; }
+  #dawn { position: fixed; inset: 0; background: #000; }
+  .view { position: fixed; inset: 0; display: none; }
+
+  /* the clock */
+  .clock #clockv { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+  #ctime { font-size: min(27vw, 50vh); font-weight: 200; letter-spacing: -0.03em; line-height: 1; font-variant-numeric: tabular-nums; }
+  #ctime small { font-size: 0.2em; font-weight: 400; margin-left: 0.12em; vertical-align: 1.1em; letter-spacing: 0; }
+  #cdate { font-size: min(4.2vw, 7.5vh); color: #a7a29a; margin-top: 2vh; }
+  #cnext { font-size: min(3.4vw, 6vh); color: #d9a441; margin-top: 4vh; min-height: 1.2em; }
+  .bell { display: inline-block; width: .9em; height: .9em; vertical-align: -.1em; margin-right: .35em; }
+  #buttons { display: none; gap: 3vw; margin-top: 5vh; }
+  #buttons button { font-size: min(4.6vw, 8.4vh); border-radius: 6vh; padding: 3vh 4vw; min-width: 30vw; }
+  .main { background: #fff6e4; color: #2b1a05; }
+  .side { background: #2b2116; color: #ffe7b8; }
+  #open { display: none; }
+
+  /* night: red only, digits across the width, the next alarm along the bottom, clear of the screen's own … button */
+  .night #ctime { color: #ff2a12; font-size: min(37vw, 66vh); }
+  .night #ctime.short { font-size: min(47vw, 84vh); }
+  .night #ctime small { position: fixed; left: 4vw; bottom: 4vh; margin: 0; font-size: min(4vw, 7vh); line-height: 1.2; }
+  .night #cdate { display: none; }
+  .night #cnext { color: #d01a0a; font-size: min(4vw, 7vh); position: fixed; right: 9vw; bottom: 4vh; margin: 0; line-height: 1.2; }
+  .night.peek #ctime { color: #ff5a3c; }
+  .night.peek #ctime, .night.peek #ctime.short { font-size: min(30vw, 54vh); }
+  .night.peek #cnext { color: #ff2a12; }
+  .night.peek #cdate { display: block; position: fixed; top: 5vh; left: 5vw; margin: 0; color: #e0200e; font-size: min(4vw, 7vh); line-height: 12vh; }
+  .night.peek #open { display: block; position: fixed; top: 5vh; right: 5vw; height: 12vh; padding: 0 4vw; border-radius: 6vh; background: #3a0a05; color: #ff5a3c; font-size: min(4vw, 7vh); }
+
+  /* sunrise, ringing, snoozed: dark words on a light sky once it's light */
+  .sun #clockv { text-shadow: 0 0 2vh rgba(0,0,0,.45); }
+  .bright #clockv { color: #2b1a05; }
+  .bright #cdate { color: #5a3d14; }
+  .bright #cnext { color: #6d4209; }
+  .sunrise.touched #buttons, .preview.touched #buttons, .ringing #buttons, .snoozed #buttons { display: flex; }
+
+  /* the next seven days */
+  .days #daysv { display: flex; flex-direction: column; padding: 3vh 4vw 9vh; box-sizing: border-box; background: #000; }
+  .bar { display: flex; align-items: center; justify-content: space-between; height: 13vh; flex: none; }
+  .bar h1 { font-size: 7vh; font-weight: 600; margin: 0; }
+  .bar button { height: 11vh; padding: 0 3.4vw; border-radius: 5.5vh; font-size: 5.2vh; background: #262320; }
+  #list { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  .day { flex: 1; display: grid; grid-template-columns: 20vw 21vw 1fr 19vw; align-items: center; width: 100%; padding: 0 1vw; border-top: 1px solid #2a2622; text-align: left; font-weight: 400; font-size: 5vh; }
+  .day b { font-weight: 600; }
+  .day .t { font-size: 6.4vh; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .day .w { color: #a7a29a; font-size: 4.2vh; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .day .go { justify-self: end; color: #d9a441; font-size: 4.6vh; font-weight: 600; }
+  .day.off .t { color: #8a847b; font-weight: 400; }
+  .edit #editv { display: flex; flex-direction: column; align-items: center; justify-content: space-between; padding: 4vh 4vw 9vh; box-sizing: border-box; background: #000; }
+  #ewhat { font-size: 6.4vh; font-weight: 600; text-align: center; }
+  #ewhy { font-size: 4.4vh; color: #a7a29a; margin-top: 1vh; text-align: center; }
+  .dial { display: flex; align-items: center; gap: 2.4vw; }
+  .dial .col { display: flex; flex-direction: column; align-items: center; gap: 1.6vh; }
+  .dial button { width: 17vw; height: 13vh; border-radius: 3vh; background: #262320; font-size: 8vh; font-weight: 400; line-height: 1; }
+  .dial span { font-size: 17vh; line-height: 1; font-weight: 300; font-variant-numeric: tabular-nums; }
+  .row { display: flex; gap: 2.4vw; }
+  .row button { height: 13vh; padding: 0 3.6vw; border-radius: 6.5vh; font-size: 5.2vh; background: #262320; }
+  .row .main { background: #fff6e4; }
+  #say { position: fixed; left: 0; right: 0; bottom: 2vh; text-align: center; font-size: 4vh; color: #ff8a70; z-index: 3; }
+  /* in the dark the pages stay red too */
+  .dark #daysv, .dark #editv { color: #ff4a30; }
+  .dark .bar button, .dark .dial button, .dark .row button { background: #330a05; color: #ff5a3c; }
+  .dark .row .main { background: #ff3a20; color: #1c0300; }
+  .dark .day { border-color: #3a0c06; }
+  .dark .day .w, .dark .day.off .t, .dark #ewhy { color: #c8301c; }
+  .dark .day .go { color: #ff5a3c; }
+
+  @media (orientation: portrait) {
+    #ctime, .night #ctime { font-size: 35vw; }
+    #ctime.short, .night #ctime.short { font-size: 45vw; }
+    .night.peek #ctime, .night.peek #ctime.short { font-size: 35vw; }
+    #ctime small, .night #ctime small { position: static; display: block; font-size: 0.24em; margin: 0.3em 0 0; }
+    #cdate, #cnext { font-size: 6vw; }
+    .night #cnext { font-size: 5.5vw; left: 0; right: 0; bottom: 14vh; text-align: center; }
+    .night.peek #cdate { left: 0; right: 0; top: 16vh; font-size: 6vw; line-height: 1.2; }
+    .night.peek #open { height: 8vh; font-size: 6vw; }
+    #buttons { flex-direction: column; gap: 3vh; }
+    #buttons button { font-size: 8vw; width: 78vw; }
+    .bar { height: 8vh; } .bar h1 { font-size: 7vw; } .bar button { height: 7vh; font-size: 4.4vw; }
+    .day { grid-template-columns: 24vw 27vw 1fr; font-size: 4.2vw; } .day .t { font-size: 5.6vw; } .day .w { font-size: 3.4vw; white-space: normal; } .day .go { display: none; }
+    .dial span { font-size: 17vw; } .dial button { width: 24vw; height: 9vh; }
+    .row { flex-direction: column; gap: 2vh; } .row button { width: 84vw; height: 8vh; font-size: 5vw; }
+    #ewhat { font-size: 7vw; } #ewhy { font-size: 4.2vw; } #say { font-size: 4vw; }
+  }
+</style>
+</head>
+<body class="clock night">
+<div id="dawn"></div>
+<div id="clockv" class="view">
+  <div id="ctime"></div>
+  <div id="cdate"></div>
+  <div id="cnext"></div>
+  <div id="buttons"><button id="b1" class="side"></button><button id="b2" class="main"></button></div>
+  <button id="open">Alarms</button>
+</div>
+<div id="daysv" class="view">
+  <div class="bar"><h1>Alarms</h1><button id="all"></button><button id="done">Done</button></div>
+  <div id="list"></div>
+</div>
+<div id="editv" class="view">
+  <div><div id="ewhat"></div><div id="ewhy"></div></div>
+  <div class="dial">
+    <div class="col"><button data-add="60">+</button><button data-add="-60">&minus;</button></div>
+    <span id="etime"></span>
+    <div class="col"><button data-add="5">+</button><button data-add="-5">&minus;</button></div>
+  </div>
+  <div class="row"><button id="cancel">Cancel</button><button id="skip"></button><button id="back"></button><button id="save" class="main">Save</button></div>
+</div>
+<div id="say"></div>
+<script>
+  // The alarm module's face (../README.md). The module on this Pi runs the alarms: its schedule, the sound and the
+  // light. This page asks it what's on (`face`, each second), draws that, and passes on taps. It's the night slide of a
+  // board and, while an alarm is on, the module's status view over whatever slide shows. If the module doesn't answer,
+  // it's still a clock, and says so.
+  var alarm = null, slides = null;
+  var face = null, faceAt = 0, lost = false;
+  var page = 'clock', touchedUntil = 0, idleAt = 0, sayUntil = 0;
+  var days = [], edit = null, busy = false, endedFor = 0;
+
+  function $(id) { return document.getElementById(id); }
+  function pad(n) { return String(n).padStart(2, '0'); }
+  function hm(h, m) { return (h % 12 || 12) + ':' + pad(m); }
+  function ap(h) { return h < 12 ? 'AM' : 'PM'; }
+  function nice(t) { var p = t.split(':').map(Number); return hm(p[0], p[1]) + ' ' + ap(p[0]); }
+  function call(action, args) {
+    if (!alarm) return Promise.reject(new Error('The alarm module isn\'t running on this Pi.'));
+    return alarm.call(action, args);
+  }
+  function say(t) { $('say').textContent = t; sayUntil = Date.now() + 6000; }
+
+  // ---- the sky: black, deep red, orange, warm white
+  var STOPS = [[0, [0, 0, 0]], [0.25, [40, 6, 2]], [0.5, [140, 40, 8]], [0.75, [240, 140, 50]], [1, [255, 236, 200]]];
+  function sky(p) {
+    p = Math.max(0, Math.min(1, p));
+    for (var i = 1; i < STOPS.length; i++) {
+      if (p <= STOPS[i][0]) {
+        var a = STOPS[i - 1], b = STOPS[i], f = (p - a[0]) / (b[0] - a[0]);
+        return a[1].map(function (c, j) { return Math.round(c + (b[1][j] - c) * f); });
+      }
+    }
+    return STOPS[STOPS.length - 1][1];
+  }
+  function dawn(p) {
+    $('dawn').style.background = p <= 0 ? '#000' : 'radial-gradient(ellipse 130% 100% at 50% 110%, rgb(' + sky(p).join(',') + ') 0%, rgb(' + sky(p * 0.75).join(',') + ') 65%, rgb(' + sky(p * p * 0.6).join(',') + ') 115%)';
+  }
+
+  function when(at, now) {
+    var d = new Date(at * 1000);
+    var gap = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000);
+    return hm(d.getHours(), d.getMinutes()) + ' ' + ap(d.getHours()) + ' ' + (gap === 0 ? 'today' : gap === 1 ? 'tomorrow' : d.toLocaleDateString(undefined, { weekday: 'long' }));
+  }
+  function bell(el, text) {
+    el.textContent = '';
+    var s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('class', 'bell');
+    p.setAttribute('fill', 'currentColor');
+    p.setAttribute('d', 'M12 22a2.5 2.5 0 0 0 2.4-2h-4.8a2.5 2.5 0 0 0 2.4 2zm7-6V11a7 7 0 0 0-5.5-6.8V3.5a1.5 1.5 0 0 0-3 0v.7A7 7 0 0 0 5 11v5l-2 2v1h18v-1z');
+    s.appendChild(p); el.appendChild(s); el.appendChild(document.createTextNode(text));
+  }
+
+  // ---- drawing
+  var WORDS = { sunrise: ['Stay in bed', 'I\'m up'], ringing: ['Snooze', 'Stop'], snoozed: ['', 'Stop'], preview: ['', 'Stop'] };
+  function on() { return !!face && face.mode !== 'idle'; }
+  function justUp(now) { return !!face && face.stopped_at > 0 && now.getTime() / 1000 - face.stopped_at < 90; }
+
+  function draw() {
+    var now = new Date(), t = now.getTime(), h = now.getHours();
+    if (t > sayUntil) $('say').textContent = '';
+    if (on()) { page = 'clock'; edit = null; }  // an alarm comes before anything someone was doing
+    else if (page !== 'clock' && t > idleAt) { page = 'clock'; edit = null; }
+    var dark = h >= 19 || h < 8;
+    if (page !== 'clock') { document.body.className = page + (dark ? ' dark' : ''); dawn(0); return; }
+
+    var touched = t < touchedUntil;
+    var mode = on() ? face.mode : justUp(now) && !touched ? 'up' : 'night';  // a tap after Stop still gets to the alarms
+    var p = mode === 'night' ? 0 : mode === 'sunrise' || mode === 'preview' ? face.progress : mode === 'snoozed' ? 0.9 : 1;
+    document.body.className = 'clock ' + mode + (mode === 'night' ? '' : p > 0.8 ? ' bright' : ' sun') + (touched ? (mode === 'night' ? ' peek' : ' touched') : '');
+    dawn(p);
+
+    var c = $('ctime'); c.textContent = hm(h, now.getMinutes()); c.className = c.textContent.length < 5 ? 'short' : '';
+    var s = document.createElement('small'); s.textContent = ap(h); c.appendChild(s);
+    $('cdate').textContent = now.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+
+    var n = $('cnext');
+    if (lost) n.textContent = 'The alarm isn\'t answering';
+    else if (!face) n.textContent = '';
+    else if (mode === 'snoozed') { var z = new Date(face.snooze_until * 1000); n.textContent = 'Snoozing until ' + hm(z.getHours(), z.getMinutes()); }
+    else if (mode === 'preview') n.textContent = 'Preview: ' + face.routine;
+    else if (mode === 'ringing') n.textContent = '';
+    else if (mode === 'sunrise') bell(n, when(face.alarm_at, now));
+    else if (face.paused) n.textContent = 'All alarms are off';
+    else if (face.next_at) bell(n, when(face.next_at, now));
+    else n.textContent = 'No alarm set';
+
+    var w = WORDS[mode] || ['', ''];
+    $('b1').textContent = w[0]; $('b1').style.display = w[0] ? '' : 'none'; $('b2').textContent = w[1];
+    // Up: the night is over, so the board goes on to its day slides.
+    if (slides && mode === 'up' && t / 1000 - face.stopped_at > 4 && endedFor !== face.stopped_at) {
+      endedFor = face.stopped_at;
+      slides.end().catch(function () {});  // it isn't night, or this slide isn't the one showing
+    }
+  }
+
+  function look() {
+    return call('face').then(function (f) { face = f; faceAt = Date.now(); lost = false; }, function () {
+      if (Date.now() - faceAt > 15000) { lost = true; face = null; }
+    }).then(draw);
+  }
+  function press(action, args) {
+    if (busy) return;
+    busy = true; touchedUntil = 0;
+    call(action, args).catch(function (e) { say(e.message); }).then(function () { busy = false; return look(); });
+  }
+  function first() { if (on()) press({ sunrise: 'stop', ringing: 'snooze' }[face.mode] || 'stop', face.mode === 'sunrise' ? { light_off: true } : {}); }
+  function second() { if (on()) press('stop', {}); }
+
+  // ---- the next seven days
+  function go(p) { page = p; idleAt = Date.now() + 60000; draw(); }
+  function openDays() {
+    return call('days', {}).then(function (r) { days = r.days; list(); go('days'); }, function (e) { say(e.message); });
+  }
+  function why(d) {
+    if (d.why === 'all alarms are off') return 'All alarms are off';
+    if (d.passed) return 'Done for today';
+    if (d.changed && d.time) return d.usual ? 'Changed, usually ' + nice(d.usual) : d.why === 'changed for this date' ? 'This day only' : d.why;
+    if (d.changed) return d.usual ? 'Skipped, usually ' + nice(d.usual) : 'Skipped';
+    if (/^holiday: /.test(d.why)) return d.why.slice(9);
+    return d.why === 'weekly' ? 'Every ' + d.day : '';
+  }
+  function list() {
+    var paused = !!(face && face.paused);
+    $('all').textContent = paused ? 'Turn alarms on' : 'Turn all off';
+    $('list').textContent = '';
+    days.forEach(function (d, i) {
+      var b = document.createElement('button'); b.className = 'day' + (d.time && !d.passed ? '' : ' off');
+      var dt = d.date.split('-').map(Number), date = new Date(dt[0], dt[1] - 1, dt[2]);
+      [['b', '', i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : date.toLocaleDateString(undefined, { weekday: 'short' }) + ' ' + dt[2]],
+       ['span', 't', d.time ? nice(d.time) : 'No alarm'], ['span', 'w', why(d)], ['span', 'go', paused || d.passed ? '' : 'Change']].forEach(function (x) {
+        var e = document.createElement(x[0]); e.className = x[1]; e.textContent = x[2]; b.appendChild(e);
+      });
+      b.onclick = function () { if (!paused && !d.passed) openEdit(d, i); };
+      $('list').appendChild(b);
+    });
+  }
+  function openEdit(d, i) {
+    var t = (d.time || d.usual || '07:00').split(':').map(Number);
+    edit = { day: d, minutes: t[0] * 60 + t[1] };
+    $('ewhat').textContent = (i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : d.day) + ' only';
+    $('ewhy').textContent = d.time ? why(d).replace(/^This day only$/, '') : why(d) || 'No alarm on this day';
+    $('skip').textContent = 'No alarm'; $('skip').style.display = d.time ? '' : 'none';
+    $('back').textContent = 'Back to usual'; $('back').style.display = d.changed ? '' : 'none';
+    dial(0); go('edit');
+  }
+  function dial(add) {
+    edit.minutes = (edit.minutes + add + 1440) % 1440;
+    $('etime').textContent = hm(Math.floor(edit.minutes / 60), edit.minutes % 60) + ' ' + ap(Math.floor(edit.minutes / 60));
+    idleAt = Date.now() + 60000;
+  }
+  function change(args) {
+    if (busy || !edit) return;
+    busy = true;
+    args.date = edit.day.date;
+    call('date', args).then(function (r) { days = r.days.slice(0, 7); edit = null; return look(); }).then(function () { list(); go('days'); }, function (e) { say(e.message); })
+      .then(function () { busy = false; });
+  }
+  $('open').onclick = function (e) { e.stopPropagation(); openDays(); };
+  $('done').onclick = function (e) { e.stopPropagation(); touchedUntil = 0; go('clock'); };
+  $('all').onclick = function () {
+    if (busy) return;
+    busy = true;
+    call('pause', { paused: !(face && face.paused) }).then(function (r) { days = r.days; if (face) face.paused = r.paused; return look(); })
+      .then(function () { list(); go('days'); }, function (e) { say(e.message); }).then(function () { busy = false; });
+  };
+  document.querySelectorAll('[data-add]').forEach(function (b) { b.onclick = function () { dial(Number(b.getAttribute('data-add'))); }; });
+  $('cancel').onclick = function () { edit = null; go('days'); };
+  $('skip').onclick = function () { change({ alarm: 'off' }); };
+  $('back').onclick = function () { change({ alarm: 'back' }); };
+  $('save').onclick = function () { change({ alarm: 'on', time: pad(Math.floor(edit.minutes / 60)) + ':' + pad(edit.minutes % 60) }); };
+
+  $('b1').onclick = function (e) { e.stopPropagation(); first(); };
+  $('b2').onclick = function (e) { e.stopPropagation(); second(); };
+  document.addEventListener('click', function () { if (page === 'clock') { touchedUntil = Date.now() + 15000; draw(); } else idleAt = Date.now() + 60000; });
+
+  // Keys, from a remote or keyboard. While an alarm rings, OK or space stops it and any other key snoozes, so a
+  // half-asleep press of the wrong button never stops one. Back and Home must not leave the screen.
+  var MODIFIERS = ['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'NumLock', 'Fn'];
+  document.addEventListener('keydown', function (e) {
+    if (MODIFIERS.indexOf(e.key) >= 0) return;
+    e.preventDefault();
+    if (e.repeat) return;
+    var ok = e.key === 'Enter' || e.key === ' ';
+    if (face && face.mode === 'ringing') return ok ? second() : first();
+    if (on() && ok && Date.now() < touchedUntil) return second();
+    touchedUntil = Date.now() + 15000; draw();
+  });
+
+  async function start() {
+    draw();
+    var module = await use('module');
+    if (module) alarm = module('alarm'); else lost = true;
+    slides = await use('slideshow');
+    look();
+    setInterval(look, 1000);
+  }
+  start();
+</script>
+</body>
+</html>

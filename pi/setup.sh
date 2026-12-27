@@ -5,9 +5,7 @@
 set -euo pipefail
 HOST=${1:?usage: ./setup.sh pi@<host>}
 cd "$(dirname "$0")"
-# The files a release ships, from release.sh, so the two never drift apart.
-FILES=$(sed -n 's/^FILES="\(.*\)"$/\1/p' release.sh)
-[ -n "$FILES" ] || { echo "No FILES line in release.sh" >&2; exit 1; }
+FILES=$(cat FILES)   # what a release ships
 for f in $FILES; do [ -e "$f" ] || { echo "Missing $f" >&2; exit 1; }; done
 ssh "$HOST" 'rm -rf /tmp/kyle-pi && mkdir /tmp/kyle-pi'
 scp $FILES "$HOST:/tmp/kyle-pi/"

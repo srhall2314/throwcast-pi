@@ -7,7 +7,7 @@ The Pi starts it when the printer's USB serial chip is plugged in, as dm-printer
 printer.upload needs (internet, public hosts only: printer.public_host). Its state is its own folder: print files, the
 job buffer, the "printing" marker, finished prints for the Inbox. The slicer runs in the module's sandbox job.
 """
-import os, sys, time
+import json, os, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -55,6 +55,38 @@ def slicer_in_sandbox(m):
     return run
 
 
+IDLE_CHOICES = (5, 10, 20)  # minutes; never longer than printer.IDLE_HEAT_S
+
+
+def add_settings(m, p):
+    """printer.settings: what the screen's Settings page shows (module.json settings) and the owner's AI can set. Saved
+    on the Pi. How the screen shows a print is the Pi's status view (status.view), not this."""
+    path = os.path.join(m.state_dir, 'settings.json')
+    try:
+        with open(path) as f:
+            saved = json.load(f)
+        if saved.get('idle_heat_minutes') in IDLE_CHOICES:
+            p.idle_heat = min(P.IDLE_HEAT_S, saved['idle_heat_minutes'] * 60)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+    def values():
+        return {'idle_heat_minutes': p.idle_heat // 60,
+                'printer': f'{P.PROFILE["name"]}, {"connected" if p.found else "not connected"}'}
+
+    @m.tool('settings', 'The printer\'s own settings; give the ones that change. idle_heat_minutes: how long the heaters stay '
+            'on with nothing printing (a preheat nobody followed up) before they turn off by themselves.',
+            {'idle_heat_minutes': {'type': 'number', 'description': '5, 10 or 20.', 'enum': list(IDLE_CHOICES)}}, 10)
+    def settings(a):
+        v = a.get('idle_heat_minutes')
+        if v is not None:
+            if v not in IDLE_CHOICES or isinstance(v, bool):
+                raise dm.ToolError('bad_args', 'idle_heat_minutes is 5, 10 or 20.')
+            p.idle_heat = min(P.IDLE_HEAT_S, int(v) * 60)
+            dm.private_write(path, json.dumps({'idle_heat_minutes': int(v)}))
+        return values()
+
+
 def main(m=None):
     m = m or dm.Module(folder=HERE)
     P.log = dm.log
@@ -97,6 +129,7 @@ def main(m=None):
         return run
     for t in P.TOOLS:
         m.add_tool(t, tool(t['name'].split('.', 1)[1]))
+    add_settings(m, p)
     m.stream(P.STREAM)
     m.available = lambda: p.found
     m.busy = lambda: bool(p.host)

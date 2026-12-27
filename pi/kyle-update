@@ -3,7 +3,7 @@
 # Run by kyle-update.timer (after boot, then every 6 hours) and by the client.update action
 # (kyle-pi-helper starts kyle-update.service).
 #
-# A release is a tarball signed with Kyle's Pi release key (kyle-display/pi/release.sh).
+# A release is a tarball signed with Kyle's Pi release key (our own).
 # It's installed only when its signature checks against the key installed here
 # (/usr/local/share/kyle-pi/allowed_signers) and its version is newer than this one.
 set -euo pipefail

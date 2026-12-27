@@ -1,0 +1,4 @@
+{ "GET /api/board-read": { "status": 200, "body": { "records": [
+  { "at": "2026-12-23T12:41:00Z", "fields": { "bird": "Carolina Wren", "scientific": "Thryothorus ludovicianus", "day": "2026-12-23", "visits": 3, "last_heard": "2026-12-23T08:02:00-05:00" } },
+  { "at": "2026-12-23T12:44:00Z", "fields": { "bird": "Yellow-bellied Sapsucker", "scientific": "Sphyrapicus varius", "day": "2026-12-23", "visits": 1, "last_heard": "2026-12-23T07:53:00-05:00" } }
+] } } }

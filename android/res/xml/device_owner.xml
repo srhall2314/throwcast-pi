@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- OwnerReceiver: device owner for silent self-updates; no admin policies. -->
+<device-admin>
+    <uses-policies />
+</device-admin>

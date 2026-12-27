@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bird day</title>
+<style>
+* { box-sizing: border-box; margin: 0 }
+html, body { height: 100%; overflow: hidden; background: #f4e8cf }
+/* Drawn at 1280x744 and scaled to the screen. */
+#stage { position: absolute; left: 50%; top: 50%; width: 1280px; height: 744px; margin: -372px 0 0 -640px; color: #2a2620; font: 400 20px/1.3 Inter, sans-serif }
+header { position: absolute; left: 40px; top: 20px; right: 40px; display: flex; align-items: baseline; gap: 26px }
+h1 { font: 800 46px/1.1 Fraunces, serif }
+#sub { font-size: 21px; color: #5d5342 }
+svg, #birds { position: absolute; left: 0; top: 0 }
+.bird { position: absolute; width: 94px; text-align: center; font-size: 12.5px; line-height: 14px; font-weight: 500 }
+.long { font-size: 11px }
+.bird canvas, .bird i { display: block; margin: 0 auto 3px; border-radius: 12px; background: #fbf3e0 }
+</style>
+</head>
+<body>
+<div id="stage">
+  <svg width="1280" height="744" viewBox="0 0 1280 744"></svg>
+  <div id="birds"></div>
+  <header><h1></h1><div id="sub"></div></header>
+</div>
+<script>
+for (const [name, weight, path] of [
+  ['Fraunces', '800', 'fraunces/v40/6NUh8FyLNQOQZAnv9bYEvDiIdE9Ea92uemAk_WBq8U_9v0c2Wa0K7iN7hzFUPJH58njr1a03gg7S2nfgRYIcNxyTCf7T.woff2'],
+  ['Inter', '100 900', 'inter/v21/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa1ZL7.woff2'],
+]) {
+  fetch('https://fonts.gstatic.com/s/' + path).then((r) => r.arrayBuffer())
+    .then((data) => new FontFace(name, data, { weight }).load()).then((f) => document.fonts.add(f)).catch(() => {});
+}
+
+const $ = (q) => document.querySelector(q);
+const el = (tag, text) => Object.assign(document.createElement(tag), { textContent: text || '' });
+// On the 1280x744 stage: birds from TOP down to the rays, the rays on the bar, and the time below it.
+const LEFT = 28, WIDTH = 1224, TOP = 90, RAYS = 56, BAR = 648, THICK = 38;
+const COLUMNS = 13, ROWS = 5;
+const INK = '#2a2620';
+let config = {}, birds = [], pictures = {}, loaded = false, drawn = '';
+
+const clock = (t) => (Math.floor(t / 60) % 12 || 12) + ':' + String(Math.floor(t % 60)).padStart(2, '0');
+const isoDay = (d) => [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-');
+const minutes = (d) => d.getHours() * 60 + d.getMinutes();
+
+// Sunrise and sunset in this screen's local minutes (NOAA's formulas, good to a minute or two); null without a place in
+// config.json, or on a day the sun doesn't rise or set.
+function sun(day) {
+  const { lat, lon } = config, rad = Math.PI / 180;
+  if (typeof lat !== 'number' || typeof lon !== 'number') return null;
+  const n = Math.round((Date.UTC(day.getFullYear(), day.getMonth(), day.getDate()) - Date.UTC(day.getFullYear(), 0, 1)) / 864e5);
+  const g = 2 * Math.PI / 365 * n;
+  const eq = 229.18 * (0.000075 + 0.001868 * Math.cos(g) - 0.032077 * Math.sin(g) - 0.014615 * Math.cos(2 * g) - 0.040849 * Math.sin(2 * g));
+  const d = 0.006918 - 0.399912 * Math.cos(g) + 0.070257 * Math.sin(g) - 0.006758 * Math.cos(2 * g) + 0.000907 * Math.sin(2 * g)
+    - 0.002697 * Math.cos(3 * g) + 0.00148 * Math.sin(3 * g);
+  const c = Math.cos(90.833 * rad) / (Math.cos(lat * rad) * Math.cos(d)) - Math.tan(lat * rad) * Math.tan(d);
+  if (Math.abs(c) > 1) return null;
+  const ha = Math.acos(c) / rad, noon = 720 - 4 * lon - eq;
+  const zone = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 12).getTimezoneOffset();
+  const here = (m) => (Math.round(m - zone) + 2880) % 1440;
+  return { rise: here(noon - 4 * ha), set: here(noon + 4 * ha) };
+}
+
+// The Birds board: one record per kind of bird per day. heard_at is "07:40 08:10x3": visits by 10 minutes of the day.
+function readLog(records) {
+  return (records || []).map((r) => r.fields).filter((f) => f && f.bird && f.day).map((f) => ({
+    name: f.bird, sci: f.scientific, day: f.day, visits: f.visits || 1, last: Date.parse(f.last_heard) || 0,
+    slots: [...String(f.heard_at || '').matchAll(/(\d\d):(\d)0(?:x(\d+))?/g)].map((m) => [m[1] * 60 + m[2] * 10, Number(m[3] || 1)]),
+  }));
+}
+
+// The last 24 hours, one entry per kind of bird: today's visits up to now, and yesterday's from this time on. So the dial
+// never empties at midnight: ahead of the hand is yesterday, and the hand clears it as it goes round.
+function lastDay(rows, now) {
+  const today = isoDay(now), yesterday = isoDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
+  const slot = Math.floor(minutes(now) / 10) * 10, got = new Map();
+  for (const r of rows) {
+    if (r.day !== today && r.day !== yesterday) continue;
+    const slots = r.slots.filter(([m]) => r.day === today || m > slot);
+    // A row without heard_at only says when the bird was last heard.
+    if (!slots.length && (r.slots.length || now - r.last > 864e5)) continue;
+    const b = got.get(r.sci) || { name: r.name, sci: r.sci, visits: 0, last: 0, slots: [] };
+    b.visits += slots.length ? slots.reduce((n, [, k]) => n + k, 0) : r.visits;
+    b.last = Math.max(b.last, r.last);
+    b.slots.push(...slots);
+    got.set(r.sci, b);
+  }
+  return [...got.values()].sort((a, b) => b.last - a.last);
+}
+
+// The bird pictures board: a note per bird, with its picture and a line "Scientific name: ...".
+function readPictures(notes) {
+  const got = {};
+  for (const n of notes || []) {
+    const url = (String(n.content).match(/https:\/\/img\.trykyle\.com\/[^\s)"'>]+/) || [])[0];
+    const sci = (String(n.content).match(/Scientific name: *([A-Z][a-z-]+ [a-z-]+)/) || [])[1];
+    const crop = (String(n.content).match(/Crop: *([\d.]+)%? +([\d.]+)%? +([\d.]+)%? +([\d.]+)%?/) || []).slice(1).map(Number);
+    if (url) got[sci || n.title] = got[n.title] = { url, crop: crop.length ? crop : null };
+  }
+  return got;
+}
+const pictureOf = (b) => pictures[b.sci] || pictures[b.name];
+
+// Kept in plain memory, not on the graphics chip: on a photo frame's old browser (WebView 106) the small ones came out blank.
+const pen = (canvas) => canvas.getContext('2d', { willReadFrequently: true });
+
+// Each picture is cut to a small square once and kept: the plates are far larger than a face on the dial.
+const small = new Map();
+function square({ url, crop }) {
+  const key = url + (crop || '');
+  if (!small.has(key)) {
+    small.set(key, new Promise((done) => {
+      const img = new Image();
+      img.onload = () => {
+        const [x, y, w, h] = (crop || [0, 0, 100, 100]).map((n, i) => n / 100 * (i % 2 ? img.naturalHeight : img.naturalWidth));
+        // A wide picture is shown whole, above and below it paper: cut square, its bird would lose its head.
+        const side = w > h * 1.5 ? w : Math.min(w, h), top = side > h ? (h - side) / 2 : (h - side) * 0.15;
+        const c = Object.assign(document.createElement('canvas'), { width: 180, height: 180 });
+        const g = pen(c);
+        g.imageSmoothingQuality = 'high';
+        g.drawImage(img, x + (w - side) / 2, y + top, side, side, 0, 0, 180, 180);
+        done(c);
+      };
+      img.onerror = () => { small.delete(key); done(null); };
+      img.src = url;
+    }));
+  }
+  return small.get(key);
+}
+
+// Two pictures at a time: the plates are large, and a photo frame has little memory.
+let busy = 0;
+const waiting = [];
+async function put(canvas, picture) {
+  if (busy >= 2) await new Promise((go) => waiting.push(go));
+  busy++;
+  const from = await square(picture);
+  if (from && canvas.isConnected) pen(canvas).drawImage(from, 0, 0);
+  busy--;
+  if (waiting.length) waiting.shift()();
+}
+
+// Midnight to midnight, left to right. Few birds call at night, so daylight gets the wider part, about 70%, in the middle.
+function scale(s) {
+  const rise = s && s.rise < s.set ? s.rise : 420, set = s && s.rise < s.set ? s.set : 1080;
+  const day = Math.max((set - rise) / 1440, 0.7) * WIDTH, night = (WIDTH - day) / (1440 - set + rise);
+  const a = LEFT + rise * night, b = a + day;
+  return {
+    rise, set, a, b,
+    x: (t) => t < rise ? LEFT + t * night : t < set ? a + (t - rise) / (set - rise) * day : b + (t - set) * night,
+  };
+}
+
+// The bar: night and day, with the hours in it, rays on top for how often birds were heard, and the time below.
+function drawBar(now, heard, s, at) {
+  const t = minutes(now), out = [], x = (m) => at.x(m).toFixed(1);
+  // Night turns into day at sunrise, and back at sunset: the same colors, mirrored.
+  const dawn = [[-14, '#33415f'], [8, '#8f6a78'], [36, '#eeb070'], [110, '#f9dc93']];
+  const stops = [...dawn.map(([d, c]) => [at.a + d, c]), ...dawn.map(([d, c]) => [at.b - d, c]).reverse()];
+  out.push(`<defs><linearGradient id="sky" x1="${LEFT}" x2="${LEFT + WIDTH}" y1="0" y2="0" gradientUnits="userSpaceOnUse">${stops.map(([p, c]) => `<stop offset="${((p - LEFT) / WIDTH).toFixed(4)}" stop-color="${c}"/>`).join('')}</linearGradient></defs>`);
+  out.push(`<rect x="${LEFT}" y="${BAR}" width="${WIDTH}" height="${THICK}" rx="10" fill="url(#sky)"/>`);
+  const count = {};   // times heard in each 10 minutes
+  for (const b of heard) for (const [m, n] of b.slots) count[m] = (count[m] || 0) + n;
+  const most = Math.max(1, ...Object.values(count));
+  for (const m in count) {
+    const wide = Math.min(6, (at.x(+m + 10) - at.x(+m)) * 0.6);
+    out.push(`<path d="M${x(+m + 5)} ${BAR - 6}V${(BAR - 10 - (RAYS - 22) * Math.sqrt(count[m] / most)).toFixed(1)}" stroke="#a8431a" stroke-width="${wide.toFixed(1)}" stroke-linecap="round"/>`);
+  }
+  for (let h = 1; h < 24; h++) {
+    const lit = h * 60 >= at.rise && h * 60 < at.set, near = Math.min(Math.abs(at.x(h * 60) - at.a), Math.abs(at.x(h * 60) - at.b));
+    if (!lit && h % 3 || near < 26) continue;
+    out.push(`<text x="${x(h * 60)}" y="${BAR + THICK / 2 + 6}" text-anchor="middle" font-size="16" font-weight="600" fill="${lit ? '#4a3a18' : '#e6eaf5'}">${(h % 12 || 12) + (h < 12 ? ' AM' : ' PM')}</text>`);
+  }
+  // Now: left of the mark is today, right of it yesterday, until the mark gets there.
+  const n = at.x(t), y = BAR + THICK + 4, words = Math.min(LEFT + WIDTH - 28, Math.max(LEFT + 28, n));
+  out.push(`<path d="M${n} ${y}l7 10h-14Z" fill="#a8431a"/><text x="${words}" y="${y + 33}" text-anchor="middle" font-size="24" font-weight="700" fill="${INK}">${clock(t)}</text>`);
+  $('svg').innerHTML = out.join('');   // numbers only: no text from a board goes in here
+}
+
+// Every bird has one place, in a column of the time it was heard: where it was heard most, birds heard in few columns first.
+// Then tall columns give to short ones, as long as the bird was heard there too, so the birds fill the day.
+function places(heard, at) {
+  const cols = Array.from({ length: COLUMNS }, () => []), size = (c) => cols[c].length;
+  const column = (m) => Math.min(COLUMNS - 1, Math.floor((at.x(m + 5) - LEFT) / WIDTH * COLUMNS));
+  const list = heard.map((b) => {
+    const n = {};
+    for (const [m, k] of b.slots) n[column(m)] = (n[column(m)] || 0) + k;
+    return { b, n, best: Object.keys(n).map(Number).sort((p, q) => n[q] - n[p]) };
+  }).filter(({ best }) => best.length).sort((p, q) => p.best.length - q.best.length || p.b.visits - q.b.visits);
+  for (const one of list) {
+    const near = cols.map((_, c) => c).sort((p, q) => Math.abs(p - one.best[0]) - Math.abs(q - one.best[0]));
+    one.at = [...one.best, ...near].find((c) => size(c) < ROWS);
+    if (one.at !== undefined) cols[one.at].push(one);
+  }
+  for (let moved = true; moved;) {
+    moved = false;
+    for (const to of cols.map((_, c) => c).sort((p, q) => size(p) - size(q))) {
+      const one = list.filter((o) => o.at !== undefined && o.n[to] && size(o.at) > size(to) + 1)
+        .sort((p, q) => size(q.at) - size(p.at) || q.n[to] / q.b.visits - p.n[to] / p.b.visits)[0];
+      if (!one) continue;
+      cols[one.at].splice(cols[one.at].indexOf(one), 1);
+      cols[one.at = to].push(one);
+      moved = true;
+      break;
+    }
+  }
+  return cols.map((c) => c.map((o) => o.b).sort((p, q) => q.visits - p.visits));
+}
+
+function draw() {
+  const now = new Date(), heard = lastDay(birds, now), s = sun(now), at = scale(s);
+  fit();
+  drawBar(now, heard, s, at);
+  const key = JSON.stringify([loaded, heard, heard.map(pictureOf)]);
+  if (key === drawn) return;
+  drawn = key;
+  const times = heard.reduce((n, b) => n + b.visits, 0);
+  $('h1').textContent = heard.length ? heard.length + ' species' : loaded ? 'No birds yet' : '';
+  $('#sub').textContent = heard.length ? `heard ${times === 1 ? 'once' : times + ' times'} in the last 24 hours` : loaded ? 'in the last 24 hours' : '';
+  $('#birds').textContent = '';
+  // Fewer rows, larger pictures.
+  const cols = places(heard, at), floor = BAR - RAYS, rows = Math.max(4, ...cols.map((c) => c.length));
+  const cell = (floor - TOP) / rows, side = Math.min(86, Math.floor(cell - 34));
+  cols.forEach((stack, c) => stack.forEach((b, row) => {
+    const div = el('div'), p = pictureOf(b);
+    div.className = /[^ ]{14}/.test(b.name) ? 'bird long' : 'bird';
+    div.style.left = LEFT + (c + 0.5) * WIDTH / COLUMNS - 47 + 'px';
+    div.style.top = floor - (row + 1) * cell + 'px';
+    const pic = p ? Object.assign(document.createElement('canvas'), { width: 180, height: 180 }) : el('i');
+    pic.style.width = pic.style.height = side + 'px';
+    div.append(pic, el('span', b.name.replace(/-/g, '-\u2060')));
+    $('#birds').appendChild(div);
+    if (p) put(pic, p);
+  }));
+}
+
+// A frame that loads behind something else can have no size yet: that is never a scale, and every draw looks again.
+function fit() {
+  const k = Math.min(innerWidth / 1280, innerHeight / 744);
+  if (k > 0) $('#stage').style.transform = `scale(${k})`;
+}
+
+(async function start() {
+  fit();
+  addEventListener('resize', fit);
+  new ResizeObserver(fit).observe(document.documentElement);
+  try { config = await (await fetch('config.json')).json(); } catch (e) { /* no place: no sunrise or sunset */ }
+  const store = await use('store'), source = await use('source');
+  const kept = store && await store.get('last').catch(() => null);
+  if (kept) { birds = kept.birds || []; pictures = kept.pictures || {}; }
+  draw();
+  (function tick() { setTimeout(() => { draw(); tick(); }, 60000 - Date.now() % 60000 + 50); })();
+  if (!source) return;
+  const read = async (name, limit) => {
+    try {
+      const r = await source(name).get('/api/board-read', { query: { limit } });
+      return r.ok ? r.data : null;
+    } catch (e) { return null; }
+  };
+  const load = async () => {
+    const [log, pics] = await Promise.all([read('bird_log', 200), read('bird_pictures', 500)]);
+    // The limits differ on purpose: the screen keeps answers by address, not by source, so the same one twice gives one board's
+    // answer for both. And an answer with nothing in it never clears what is already here.
+    if (pics && pics.notes && pics.notes.length) pictures = readPictures(pics.notes);
+    if (log && log.records && (log.records.length || !birds.length)) { birds = readLog(log.records); loaded = true; }
+    draw();
+    if (!log || !store || !birds.length) return;
+    const day = isoDay(new Date(Date.now() - 864e5)), recent = birds.filter((b) => b.day >= day), mine = {};
+    for (const b of recent) if (pictureOf(b)) mine[b.sci] = pictureOf(b);
+    store.set('last', { birds: recent, pictures: mine }).catch(() => {});
+  };
+  await load();
+  setInterval(load, 5 * 60 * 1000);
+})();
+</script>
+</body>
+</html>

@@ -2,7 +2,7 @@
 
 The publish process itself (kyle-pi-feeds publish: aiortc, PyAV's hardware H.264 encoder, Cloudflare) needs a Pi
 and a pass from Kyle: test it there with KYLE_TEST_ROUTE (the live.publish args as JSON, from tools/mint.mjs in
-throwcast-live). Without it, that test is skipped. Run: python3 -m unittest discover -s pi/test
+as Kyle sends it). Without it, that test is skipped. Run: python3 -m unittest discover -s pi/test
 """
 import importlib.machinery, importlib.util, json, os, subprocess, sys, tempfile, threading, time, unittest
 

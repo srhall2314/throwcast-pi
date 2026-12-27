@@ -755,7 +755,7 @@ def tools():
         {'name': 'printer.cancel', 'about': 'Cancel the print this Pi is running: answers "cancelling" at once, then heaters off, head '
          'lifted and parked, motors off (printer.status shows idle when done). It can\'t be resumed.', 'ttl': 15},
         {'name': 'printer.preheat', 'about': f'Heat the nozzle and bed, to load filament or get ready. Up to {HEAT_CAPS["nozzle"]} °C '
-         f'and {HEAT_CAPS["bed"]} °C. Turned off by itself after {IDLE_HEAT_S // 60} minutes with no print. Not while printing.',
+         f'and {HEAT_CAPS["bed"]} °C. Turned off by itself after {IDLE_HEAT_S // 60} minutes or less with no print (printer.settings). Not while printing.',
          'args': {'nozzle': n('°C (0 leaves it off).', min=0, max=HEAT_CAPS['nozzle']), 'bed': n('°C (0 leaves it off).', min=0, max=HEAT_CAPS['bed'])}, 'ttl': 15},
         {'name': 'printer.cooldown', 'about': 'Turn the heaters and the part fan off. Not while printing (cancel stops a print).', 'ttl': 15},
     ]
@@ -963,7 +963,7 @@ class Printer:
             self.idle_heat_check()
             if time.time() - last_poll >= self.poll:
                 last_poll = time.time()
-                # One missed answer isn't a lost link (review C13: the desk Pi dropped 7 times in 2 days, mostly seconds
+                # One missed answer isn't a lost link (a Pi 4 dropped 7 times in 2 days, mostly seconds
                 # after connecting). Three in a row, or nothing at all heard for 30 s, is.
                 if self.send('M27') is None and self.fd is not None and not self.busy():
                     misses += 1

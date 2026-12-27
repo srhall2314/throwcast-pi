@@ -24,6 +24,8 @@ MAX_TOOLS = 32
 UNCLAIMED_EVERY = 600  # s: new hardware asks kyle-update (our signed modules) at most this often
 MAX_STREAMS = 16
 MAX_FILE = 50 * 1024 * 1024  # what Kyle sends a device (protocol section 17)
+ROWS_EVERY = 60       # s: modules' rows go to Kyle at most this often
+ROWS_WAIT = 600      # s: after no board is chosen, or Kyle is out of reach or full, before asking again
 SHA256 = re.compile(r'^[0-9a-f]{64}$')
 
 
@@ -106,13 +108,15 @@ class Running:
 
 
 class Host:
-    def __init__(self, ask, log=print, modules_dir=None, call=None, ids=None, notices=None):
-        """ask(op, args): the root service (kyle-pi-root). notices: the helper's Inbox queue (add(id, event, notice))."""
+    def __init__(self, ask, log=print, modules_dir=None, call=None, ids=None, notices=None, save_rows=None):
+        """ask(op, args): the root service (kyle-pi-root). notices: the helper's Inbox queue (add(id, event, notice)).
+        save_rows(module, rows): (HTTP status, Kyle's answer) for a module's rows."""
         self.ask, self.log = ask, log
         self.dir = modules_dir or dm.MODULES_DIR
         self.call = call or dm.call
         self.ids = ids or usb_ids
         self.notices = notices
+        self.save_rows, self.rows_at = save_rows, {}  # name -> when its rows may next go
         self.mods = {}          # name -> Running
         self.bad = {}           # name -> why its manifest isn't loaded (logged once)
         self.lock = threading.Lock()
@@ -120,6 +124,7 @@ class Host:
         self.reloaded = 'unset'
         self.on_unclaimed = None  # fn(): new USB hardware no module here claims (the helper starts kyle-update)
         self.seen_ids, self.unclaimed_at = None, 0.0
+        self.scanned = False    # the folder has been read once: before that, versions() knows nothing
 
     # -- what the helper asks
 
@@ -146,14 +151,17 @@ class Host:
         return out[:MAX_STREAMS]
 
     def versions(self):
-        """The modules running, for the declarations: [{name, version}] (protocol 1.1), with each one's own title, about
-        and instructions where its manifest has them (1.2), from the manifest on this Pi."""
+        """The modules on this Pi, for the declarations: [{name, version}] (protocol 1.1), with each one's own title, about
+        and instructions where its manifest has them (1.2), and whether it's running (1.3). One whose hardware is off or
+        unplugged is still here, not running; one taken off the Pi isn't listed."""
         def entry(n, m):
             # A title that only repeats the name (none in the manifest) isn't sent.
             words = {k: m[k] for k in ('title', 'about', 'instructions') if m.get(k) and not (k == 'title' and m[k] == n)}
-            return {'name': n, 'version': m['version'], **words}
+            r = self.mods[n]
+            rows = (r.hello or {}).get('rows')
+            return {'name': n, 'version': m['version'], **words, **({'rows': rows} if isinstance(rows, dict) else {})}
         with self.lock:
-            return [entry(n, r.manifest) for n, r in sorted(self.mods.items()) if r.up]
+            return [{**entry(n, r.manifest), 'running': r.up} for n, r in sorted(self.mods.items())]
 
     def official(self):
         try:
@@ -188,6 +196,32 @@ class Host:
         if not a.get('ok'):
             raise dm.ToolError(a.get('code') or 'failed', a.get('error') or 'It failed on the Pi.')
         return a.get('value')
+
+    def settings(self):
+        """[(name, title, items)] for the running modules that have settings (module.json's settings)."""
+        with self.lock:
+            return [(n, r.manifest['title'], r.manifest['settings']) for n, r in sorted(self.mods.items())
+                    if r.up and r.manifest.get('settings')]
+
+    def screen_run(self, name, action, args):
+        """An action asked for by one of the owner's apps on this screen: only those the module's manifest names."""
+        with self.lock:
+            r = self.mods.get(name) if isinstance(name, str) else None
+        if not r or not r.up:
+            raise dm.ToolError('unavailable', 'That module isn\'t running on this Pi.')
+        if action not in r.manifest['screen']:
+            raise dm.ToolError('not_allowed', f'{name} lets apps on the screen call: {", ".join(r.manifest["screen"]) or "nothing"}.')
+        return self.run(name, action, args, timeout=30)
+
+    def dismissed(self, name, job):
+        """Its status card was tapped away: the module may want to know (an alarm snoozes)."""
+        with self.lock:
+            r = self.mods.get(name)
+        if r and r.up:
+            try:
+                self.call(r.socket, {'op': 'dismissed', 'job': job}, timeout=5)
+            except dm.IPCError:
+                pass
 
     def statuses(self):
         """[(module, status)] for the running modules with a long job to show (their last state's status card)."""
@@ -272,6 +306,7 @@ class Host:
             self.stop(self.mods[n])
             with self.lock:
                 self.mods.pop(n, None)
+        self.scanned = True
         after = (json.dumps(self.tools(), sort_keys=True), json.dumps(self.streams(), sort_keys=True))
         if after != before:
             self.changes += 1
@@ -354,6 +389,39 @@ class Host:
             except dm.IPCError as e:
                 self.log('modules:', r.name, 'outbox:', e)
 
+    def relay_rows(self, now=None):
+        """Each running module's rows to Kyle, which saves them on the board the owner chose for it. The module keeps a row
+        until Kyle has it (or refused it for good), so nothing is lost while offline."""
+        if not self.save_rows:
+            return
+        now = now or time.time()
+        with self.lock:
+            mods = [r for r in self.mods.values() if r.up and (r.hello or {}).get('rows')]
+        for r in mods:
+            if now < self.rows_at.get(r.name, 0):
+                continue
+            try:
+                a = self.call(r.socket, {'op': 'rows'}, timeout=10)
+                rows = [x for x in (a.get('value') or [] if a.get('ok') else []) if isinstance(x, dict) and isinstance(x.get('key'), str)][:50]
+                if not rows:
+                    continue
+                self.rows_at[r.name] = now + ROWS_EVERY
+                status, o = self.save_rows(r.name, [{k: v for k, v in x.items() if k != 'rev'} for x in rows])
+                if status != 200 or not isinstance(o, dict):
+                    self.rows_at[r.name] = now + ROWS_WAIT
+                    if status != 409:  # 409: no board chosen, which is fine
+                        self.log('modules:', r.name, 'rows not saved, HTTP', status)
+                    continue
+                refused = {x.get('key'): x.get('error') for x in o.get('refused') or [] if isinstance(x, dict)}
+                for k, why in refused.items():
+                    self.log('modules:', r.name, 'row', k, 'refused:', str(why)[:160])
+                taken = set(o.get('saved') or []) | set(refused)
+                self.call(r.socket, {'op': 'rows.done', 'revs': {x['key']: x.get('rev') for x in rows if x['key'] in taken}}, timeout=10)
+                if o.get('retry'):
+                    self.rows_at[r.name] = now + ROWS_WAIT
+            except dm.IPCError as e:
+                self.log('modules:', r.name, 'rows:', e)
+
     def forever(self, every=5.0, on_change=None, reload_file=None):
         n = 0
         reload_file = reload_file or os.path.join(RUN_DIR, 'reload')
@@ -363,6 +431,7 @@ class Host:
                     on_change()
                 if n % 3 == 0:
                     self.relay()
+                    self.relay_rows()
             except Exception as e:
                 self.log('modules:', type(e).__name__, str(e)[:160])
             n += 1

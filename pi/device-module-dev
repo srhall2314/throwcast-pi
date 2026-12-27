@@ -6,10 +6,14 @@ Runs on Linux and macOS (Python 3.9+). Copy it beside device_module.py, or run i
   device-module-dev check <folder>                  start the module, check what it declares as Kyle will, show what an AI sees
   device-module-dev call <folder> <tool> [json]     one tool call, as Kyle's device_action makes it: printer.status '{"since": 0}'
   device-module-dev shell <folder>                  keep it running and type calls: help lists the commands
+  device-module-dev files <folder>                  fetch module.json's files and check them, as the Pi does before a start
 
 It starts the module the way the Pi does (its "run" command, in its folder, with DEVICE_MODULE_* set and device_module
 importable) and talks to it over its socket the way the Pi's helper does. Its state goes in <folder>/.dev-state, so it
 persists between runs; delete that folder to start fresh.
+
+module.json's files (large downloads, like models) go in <folder>/.dev-state/files, where Module.file(name) finds
+them. On the Pi, root fetches them before the module starts; here, run `files` once.
 
 A file argument ({"type": "file"}) takes @path: device-module-dev call printer printer.upload '{"file": "@cube.stl"}'.
 The module gets it open over the socket, as on the Pi.
@@ -26,7 +30,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, '/usr/local/share/kyle-pi')
 import device_module as dm
 
-# Kyle's own checks on a declaration (AiBBS lib/display/device-tools.ts and streams.ts). Keep in step with them.
+# Kyle's own checks on a declaration (on its server). Keep in step with them.
 TOOL_NAME = re.compile(r'^[a-z][a-z0-9_]{0,29}\.[a-z][a-z0-9_]{0,39}$')
 ARG_NAME = re.compile(r'^[a-z][a-z0-9_]{0,39}$')
 STREAM_NAME = re.compile(r'^[a-z][a-z0-9_.-]{0,39}$')
@@ -116,6 +120,51 @@ def kyle_problems(name, hello):
     return out
 
 
+def fetch_files(folder):
+    """module.json's files into <folder>/.dev-state/files, each checked by size and SHA-256 before it gets its name."""
+    import urllib.request
+    m = dm.read_manifest(os.path.abspath(folder))
+    d = os.path.join(os.path.abspath(folder), '.dev-state', 'files')
+    os.makedirs(d, exist_ok=True)
+    ok = True
+    for f in m['files']:
+        path = os.path.join(d, f['name'])
+        if os.path.exists(path) and os.path.getsize(path) == f['bytes']:
+            with open(path, 'rb') as fh:
+                if hashlib.sha256(fh.read()).hexdigest() == f['sha256']:
+                    print(f'{f["name"]}: here already')
+                    continue
+        print(f'{f["name"]}: fetching {f["bytes"] // 1024} KB')
+        h, n = hashlib.sha256(), 0
+        try:
+            with urllib.request.urlopen(f['url'], timeout=60) as r, open(path + '.part', 'wb') as out:
+                for chunk in iter(lambda: r.read(1 << 20), b''):
+                    n += len(chunk)
+                    if n > f['bytes']:
+                        break
+                    h.update(chunk)
+                    out.write(chunk)
+        except OSError as e:
+            print(f'  failed: {e}')
+            ok = False
+            continue
+        if n != f['bytes'] or h.hexdigest() != f['sha256']:
+            print(f'  not the file module.json names ({n} bytes, sha256 {h.hexdigest()[:12]}…), so it isn\'t used')
+            os.unlink(path + '.part')
+            ok = False
+            continue
+        os.replace(path + '.part', path)
+    if not m['files']:
+        print('module.json names no files.')
+    return ok
+
+
+def missing_files(m):
+    d = os.path.join(m.folder, '.dev-state', 'files')
+    return [f['name'] for f in m.manifest['files']
+            if not (os.path.exists(os.path.join(d, f['name'])) and os.path.getsize(os.path.join(d, f['name'])) == f['bytes'])]
+
+
 class Running:
     """The module, started as the Pi starts it."""
 
@@ -130,6 +179,7 @@ class Running:
         self.log = os.path.join(self.tmp, 'module.log')
         env = {**os.environ, 'DEVICE_MODULE_NAME': self.name, 'DEVICE_MODULE_DIR': self.folder,
                'DEVICE_MODULE_STATE': self.state, 'DEVICE_MODULE_SOCKET': self.sock,
+               'DEVICE_MODULE_FILES': os.path.join(self.state, 'files'),
                'DEVICE_MODULE_DEV_CALLER': getpass.getuser(), 'PYTHONDONTWRITEBYTECODE': '1',
                'PYTHONPATH': HERE + (os.pathsep + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else '')}
         self.out = open(self.log, 'w')
@@ -266,6 +316,10 @@ def report(m, hello):
         problems.append(('error', f'hello says name {hello.get("name")}, module.json says {m.name}.'))
     _, more = check_state(m, hello)
     problems += more
+    gone = missing_files(m)
+    if gone:
+        problems.append(('note', f'files not fetched here: {", ".join(gone)}. Run `device-module-dev files {m.folder}`; '
+                                 'the Pi fetches them before it starts the module.'))
     print(show_for_ai(hello))
     print()
     for level, words in problems:
@@ -316,10 +370,16 @@ def shell(m, hello):
 
 
 def main(argv):
-    if len(argv) < 2 or argv[0] not in ('check', 'call', 'shell'):
+    if len(argv) < 2 or argv[0] not in ('check', 'call', 'shell', 'files'):
         print(__doc__.strip().split('\n\n')[1])
         return 2
     cmd, folder = argv[0], argv[1]
+    if cmd == 'files':
+        try:
+            return 0 if fetch_files(folder) else 1
+        except dm.ManifestError as e:
+            print('module.json is not right:', e)
+            return 1
     try:
         m = Running(folder)
     except dm.ManifestError as e:

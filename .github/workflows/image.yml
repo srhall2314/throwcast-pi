@@ -1,0 +1,55 @@
+# Builds the card image on GitHub's Arm computer, starts it once with no network, and puts it on a draft release.
+# A tag image-<version> starts it, or Run workflow. Nothing is public until someone publishes the draft.
+name: Card image
+on:
+  push:
+    tags: ['image-*']
+  workflow_dispatch:
+permissions:
+  contents: write   # the draft release
+concurrency:
+  group: card-image
+jobs:
+  image:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        run: |
+          V=$(cat pi/VERSION); TAG=image-$V
+          [ "$GITHUB_REF_TYPE" != tag ] || [ "$GITHUB_REF_NAME" = "$TAG" ] || { echo "The tag is $GITHUB_REF_NAME, pi/VERSION says $V" >&2; exit 1; }
+          echo "V=$V" >> "$GITHUB_ENV"; echo "TAG=$TAG" >> "$GITHUB_ENV"
+      - name: Tools
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq systemd-container parted xz-utils
+          df -h / /mnt
+      - name: Build and boot-test
+        run: sudo pi/image/build-image-linux.sh --out "$RUNNER_TEMP/image"
+      - name: Compress, and make the file for Raspberry Pi Imager
+        run: |
+          sudo chown -R "$USER" "$RUNNER_TEMP/image"
+          pi/image/package-image.sh "$RUNNER_TEMP/image/kyle-pi-$V.img" "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          ls -l "$RUNNER_TEMP/image"; cat "$RUNNER_TEMP/image/kyle-pi.rpi-imager-manifest"
+      - name: Logs and the first screen
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: |
+            ${{ runner.temp }}/image/*.log
+            ${{ runner.temp }}/image/test-customer
+          retention-days: 14
+      - name: Draft release
+        run: |
+          cd "$RUNNER_TEMP/image"
+          # A published release is never replaced; a draft is.
+          if [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>/dev/null)" = false ]; then
+            echo "$TAG is already published: bump pi/VERSION" >&2; exit 1
+          fi
+          gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+          { cat "kyle-pi-$V.img.txt"; echo; echo "SHA-256 of kyle-pi-$V.img.xz: $(cut -d' ' -f1 "kyle-pi-$V.img.xz.sha256")"; } > notes.txt
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Kyle Pi card image $V" --notes-file notes.txt \
+            "kyle-pi-$V.img.xz" "kyle-pi-$V.img.xz.sha256" kyle-pi.rpi-imager-manifest

@@ -8,6 +8,9 @@ device-module: the device modules on this Pi (/opt/device-modules). Standard lib
   device-module logs <name>     its journal
   device-module run <name>      what its systemd unit runs (as dm-<name>): its "run" command in its folder
   device-module update          our signed modules: install what this Pi's hardware needs, update what's installed
+  device-module add <name>      install one of our signed modules from Kyle's library (the owner's AI: modules.add)
+  device-module busy            the modules that are busy now (a print), if any: kyle-os-update waits for them
+  device-module remove <name>   take one of our signed modules off (modules.remove); not while it's busy
 
 reload and update need root (sudo). kyle-update runs update after its own check, and the screen helper starts
 kyle-update when new hardware is plugged in.
@@ -15,7 +18,9 @@ kyle-update when new hardware is plugged in.
 Our modules ("official"): Kyle serves a catalog (modules.json) signed with the module key (module_signers), listing
 each module's version, tarball, SHA-256 and detect rule. update installs one when its hardware is plugged in and no
 local folder has its name, and updates an installed one when the catalog has a newer version, never while it's busy
-(a print). A local module (one you put in /opt/device-modules yourself) is never touched.
+(a print). A module with no hardware to detect ("detect": "always") is installed only when asked for (add). One that
+was removed isn't installed again by update, until it's added. A local module (one you put in /opt/device-modules
+yourself) is never touched.
 """
 import json, os, re, shutil, subprocess, sys, tempfile, urllib.request
 
@@ -26,6 +31,7 @@ import device_module as dm
 RELOAD = '/run/device-modules/reload'
 SHARE = '/usr/local/share/kyle-pi'
 OFFICIAL = os.environ.get('DEVICE_MODULES_OFFICIAL', '/var/lib/kyle-pi/modules-official.json')
+REMOVED = os.environ.get('DEVICE_MODULES_REMOVED', '/var/lib/kyle-pi/modules-removed.json')
 SIGNERS = os.environ.get('DEVICE_MODULE_SIGNERS', os.path.join(SHARE, 'module_signers'))
 TARBALL = re.compile(r'^[a-z][a-z0-9_]{0,28}-[0-9][0-9A-Za-z.+-]{0,40}\.tar\.gz$')
 SHA = re.compile(r'^[0-9a-f]{64}$')
@@ -101,6 +107,19 @@ def read_official():
         return {}
 
 
+def read_removed():
+    try:
+        with open(REMOVED) as f:
+            o = json.load(f)
+        return set(o) if isinstance(o, list) else set()
+    except (OSError, ValueError):
+        return set()
+
+
+def write_removed(names):
+    dm.private_write(REMOVED, json.dumps(sorted(names)))
+
+
 def install(entry, base, tmp, official):
     """One module from the catalog into /opt/device-modules/<name>, swapped in whole."""
     name = entry['name']
@@ -142,32 +161,107 @@ def install(entry, base, tmp, official):
     log('installed', name, entry['version'])
 
 
-def update():
+def well_formed(e):
+    return (isinstance(e, dict) and dm.NAME.match(str(e.get('name'))) and dm.SEMVER.match(str(e.get('version')))
+            and TARBALL.match(str(e.get('tarball'))) and SHA.match(str(e.get('sha256'))))
+
+
+def catalog(tmp):
+    """(base, entries) from Kyle's signed catalog, or raises ValueError saying why there's none."""
     base = catalog_url()
     if not base or not os.path.exists(SIGNERS):
-        log('no catalog address or no module key here; nothing to do')
+        raise ValueError('no catalog address or no module key here')
+    cat, sig = os.path.join(tmp, 'modules.json'), os.path.join(tmp, 'modules.json.sig')
+    try:
+        fetch(f'{base}/modules.json', cat, 1 << 20)
+        fetch(f'{base}/modules.json.sig', sig, 64 << 10)
+    except Exception as e:
+        raise ValueError(f'no catalog: {e}')
+    if not verify(cat, sig):
+        raise ValueError('the catalog\'s signature doesn\'t check')
+    return base, (json.load(open(cat)) or {}).get('modules') or []
+
+
+def add(name):
+    """One module from the catalog, asked for by name: installed (or updated), and no longer marked removed."""
+    if not dm.NAME.match(name or ''):
+        log('not a module name:', name)
+        return 2
+    tmp = tempfile.mkdtemp()
+    try:
+        try:
+            base, entries = catalog(tmp)
+        except ValueError as e:
+            log(e)
+            return 1
+        e = next((e for e in entries if well_formed(e) and e['name'] == name), None)
+        if not e:
+            log(name, 'isn\'t in Kyle\'s library')
+            return 1
+        official, here = read_official(), os.path.join(dm.MODULES_DIR, name)
+        if os.path.exists(here) and name not in official:
+            log(name, 'is a module of the owner\'s own here; it isn\'t replaced')
+            return 1
+        removed = read_removed()
+        if name in removed:
+            write_removed(removed - {name})
+        if name in official and os.path.exists(here) and not newer(e['version'], official[name]):
+            log(name, official[name], 'is here already')
+            return 0
+        if name in official and busy(name):
+            log(name, 'is busy; try again when it\'s done')
+            return 1
+        os.makedirs(dm.MODULES_DIR, mode=0o755, exist_ok=True)
+        install(e, base, tmp, official)
         return 0
+    except Exception as ex:
+        log(name, 'not installed:', ex)
+        return 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def remove(name):
+    """Take one of our signed modules off: stop it, remove its folder, its downloaded files and its cache/ (its other
+    state, such as settings and logs, stays), and don't install it again on update. Never a local module, never while busy."""
+    official, here = read_official(), os.path.join(dm.MODULES_DIR, name or '')
+    if not dm.NAME.match(name or '') or not os.path.exists(here):
+        log('no module', name, 'here')
+        return 1
+    if name not in official:
+        log(name, 'is a module of the owner\'s own; remove it by hand')
+        return 1
+    if busy(name):
+        log(name, 'is busy; try again when it\'s done')
+        return 1
+    subprocess.run(['systemctl', 'stop', f'device-module@{name}'])
+    shutil.rmtree(here, ignore_errors=True)
+    state = os.path.join(os.environ.get('DEVICE_MODULES_STATE', '/var/lib/device-modules'), name)
+    for made in ('files', 'cache'):  # what it fetched, and what it unpacked from that (a module's cache/ is its own)
+        shutil.rmtree(os.path.join(state, made), ignore_errors=True)
+    official.pop(name, None)
+    dm.private_write(OFFICIAL, json.dumps(official))
+    os.chmod(OFFICIAL, 0o644)
+    write_removed(read_removed() | {name})
+    log('removed', name)
+    return 0
+
+
+def update():
     import module_host
     tmp = tempfile.mkdtemp()
     try:
-        cat, sig = os.path.join(tmp, 'modules.json'), os.path.join(tmp, 'modules.json.sig')
         try:
-            fetch(f'{base}/modules.json', cat, 1 << 20)
-            fetch(f'{base}/modules.json.sig', sig, 64 << 10)
-        except Exception as e:
-            log('no catalog:', e)
-            return 0
-        if not verify(cat, sig):
-            log('the catalog\'s signature doesn\'t check; nothing installed')
-            return 1
-        entries = (json.load(open(cat)) or {}).get('modules') or []
-        official = read_official()
+            base, entries = catalog(tmp)
+        except ValueError as e:
+            log(e, '; nothing installed')
+            return 1 if 'signature' in str(e) else 0
+        official, removed = read_official(), read_removed()
         ids = module_host.usb_ids()
         os.makedirs(dm.MODULES_DIR, mode=0o755, exist_ok=True)
         for e in entries:
             try:
-                if not (isinstance(e, dict) and dm.NAME.match(str(e.get('name'))) and dm.SEMVER.match(str(e.get('version')))
-                        and TARBALL.match(str(e.get('tarball'))) and SHA.match(str(e.get('sha256')))):
+                if not well_formed(e):
                     log('skipped a malformed catalog entry')
                     continue
                 name, here = e['name'], os.path.join(dm.MODULES_DIR, e['name'])
@@ -179,8 +273,9 @@ def update():
                     if busy(name):
                         log(name, 'is busy; its update waits')
                         continue
-                elif not module_host.wanted({'detect': e.get('detect') or 'always'}, ids):
-                    continue
+                elif name in removed or (e.get('detect') or 'always') == 'always' \
+                        or not module_host.wanted({'detect': e['detect']}, ids):
+                    continue  # removed by its owner, asked for only (add), or its hardware isn't here
                 install(e, base, tmp, official)
             except Exception as ex:
                 log(e.get('name') if isinstance(e, dict) else '?', 'not installed:', ex)
@@ -234,8 +329,17 @@ def main(argv):
                 print('restarted', name)
         print('The screen helper rescans within 5 s.')
         return 0
+    if cmd == 'busy':
+        names = [n for n in folders() if busy(n)]
+        if names:
+            print(', '.join(names))
+        return 0
     if cmd == 'update':
         return update()
+    if cmd == 'add' and len(argv) == 2:
+        return add(argv[1])
+    if cmd == 'remove' and len(argv) == 2:
+        return remove(argv[1])
     if cmd == 'list':
         for name in folders():
             try:

@@ -92,7 +92,7 @@ def wav_chunks(path, np, chunk):
 def alsa_chunks(device, np, chunk, restarts=5):
     """The mic through arecord: 16 kHz mono 16-bit (plughw converts), as float32 chunks.
 
-    arecord exits on an overrun when the Pi is busy (review C14: 28 s into a print on the desk Pi). It's started
+    arecord exits on an overrun when the Pi is busy (28 s into a print on a Pi 4). It's started
     again, up to `restarts` times in a row, with a bigger buffer; a run that lasted a minute resets the count."""
     proc = {'p': None}
     signal.signal(signal.SIGTERM, lambda *a: (proc['p'] and proc['p'].terminate(), sys.exit(0)))
@@ -146,6 +146,7 @@ class Ring:
         self.np, self.size, self.buf, self.end = np, size, np.zeros(size, dtype=np.float32), 0
 
     def add(self, a):
+        self.end += max(0, len(a) - self.size)  # more than the ring holds: only its last part is kept
         a = a[-self.size:]
         i = self.end % self.size
         first = min(len(a), self.size - i)
@@ -357,7 +358,7 @@ def camera(args):
     # stdin closed: the helper went away.
 
 
-# ---- publish (0.10): a live route's source (throwcast-live, AiBBS lib/display/live-route). The owner's AI routed
+# ---- publish (0.10): a live route's source (by way of Cloudflare). The owner's AI routed
 # this Pi's camera or one of its data streams to another screen; Kyle sent a pass, and this sends it through
 # Cloudflare Realtime by way of the media Worker. Video goes through the Pi's hardware H.264 encoder (V4L2 M2M,
 # via PyAV), so a Pi 4 sends 720p30 on about a tenth of its CPU. Nothing of it passes through Kyle.

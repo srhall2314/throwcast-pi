@@ -1,0 +1,15 @@
+{
+  "kyle_app": 1,
+  "id": "alarm",
+  "name": "Alarm",
+  "version": "0.1.1",
+  "description": "The face of the alarm module on its own Pi: dim red digits at night, a sunrise, Snooze and Stop, and the next seven days to skip or change by touch. Its alarms live on the Pi; your AI sets them with the alarm tools.",
+  "design": { "width": 1280, "height": 720 },
+  "inputs": ["touch", "remote", "none"],
+  "taps": true,
+  "fallback": "fallback.html",
+  "capabilities": {
+    "module": { "alarm": {}, "required": true },
+    "slideshow": {}
+  }
+}

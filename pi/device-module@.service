@@ -13,6 +13,7 @@ Restart=always
 RestartSec=5
 TimeoutStopSec=20
 Environment=DEVICE_MODULE_SOCKET=/run/device-modules/%i/module.sock DEVICE_MODULE_STATE=/var/lib/device-modules/%i
+Environment=DEVICE_MODULE_FILES=/var/lib/device-modules/%i/files
 Environment=PYTHONDONTWRITEBYTECODE=1
 StateDirectory=device-modules/%i
 StateDirectoryMode=0700

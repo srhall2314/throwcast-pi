@@ -1,0 +1,11 @@
+[Unit]
+Description=Kyle screen: system and browser updates, once a day
+
+[Timer]
+# By the Pi's own clock, which follows the screen's time zone. A Pi that was off then catches up when it's next on.
+OnCalendar=*-*-* 13:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -4,7 +4,7 @@
 # - The user agent is Chromium's own plus our client token, so Kyle knows this
 #   is a Pi with a remote (the TV's, over HDMI-CEC, or a keyboard) that can chime,
 #   sleep and wake its screen, photograph it, update itself and run screen apps
-#   (chime, screen, capture, client and apps, all done by kyle-pi-helper), restart or reset itself and join Wi-Fi (restart, wifi: 0.13), and, in a
+#   (chime, screen, capture, client and apps, all done by kyle-pi-helper), restart or reset itself and join Wi-Fi (restart, wifi: 0.13; rotate: 0.23), and, in a
 #   live session, listen, look and report readings (mic, camera, sense: kyle-pi-feeds), and send its camera or
 #   streams live to another screen (publish, 0.10). Our version and Chrome's are read at each start, so they stay
 #   right after an update (kyle-update) or a Chromium update.
@@ -14,13 +14,80 @@
 # The tab may open only the screen's own origin and the Pi's Wi-Fi page: no other site, no file:// browsing, and no
 # devtools:// (so no DevTools window, while the helper's local debugging port still works). A keyboard user can't
 # open another page and read the screen's cookie there. KYLE_LOCKDOWN=off in /etc/kyle-screen.conf takes it away.
+# --screen (kyle-screen.service runs it as root before each start): a ribbon-cable (DSI) panel's touch.
+# - Its touch chip sometimes fails to start with the Pi (Goodix on the 5-inch Touch Display 2, "I2C communication
+#   failure"), and works when its driver is started again: that's done here, up to 5 times.
+# - Touch is turned with the picture by a calibration matrix on the touch chip (cage 0.3 can't tie it to its output).
+#   --touch <degrees> (kyle-pi-root, at each Rotate) writes it and starts the chip's driver again so it's read at once.
+# Ribbon-cable panels built upright (Raspberry Pi's Touch Displays 2), one name a line, from the panel's own size.
+upright() {
+  for s in "${KYLE_SYS:-/sys}"/class/drm/card*-DSI-*/status; do
+    [ "$(cat "$s" 2>/dev/null)" = connected ] || continue
+    d=$(dirname "$s"); m=$(head -n 1 "$d/modes" 2>/dev/null) w=${m%%x*} h=${m#*x} o=$(basename "$d")
+    [ "${h%%[!0-9]*}" -gt "$w" ] 2>/dev/null && echo "${o#card*-}"
+  done
+}
+# The turn this screen starts with: KYLE_ROTATE, or a quarter for a panel built upright (landscape).
+start_turn() {
+  case "${KYLE_ROTATE:-auto}" in 0|90|180|270) echo "$KYLE_ROTATE" ;; *) if [ -n "$(upright)" ]; then echo 90; else echo 0; fi ;; esac
+}
+touch_rule() {
+  case "$1" in 90) m='0 -1 1 1 0 0' ;; 180) m='-1 0 1 0 -1 1' ;; 270) m='0 1 0 -1 0 1' ;; *) m='1 0 0 0 1 0' ;; esac
+  mkdir -p "$RUN/udev/rules.d"
+  printf 'SUBSYSTEM=="input", KERNEL=="event*", SUBSYSTEMS=="i2c", ENV{ID_INPUT_TOUCHSCREEN}=="1", ENV{LIBINPUT_CALIBRATION_MATRIX}="%s"\n' "$m" > "$RUN/udev/rules.d/90-kyle-touch.rules"
+  udevadm control --reload
+}
+goodix() {
+  for d in "$SYS"/bus/i2c/devices/*; do
+    case "$(cat "$d/name" 2>/dev/null)" in gt9*|gt1*|goodix*) echo "$d" ;; esac
+  done
+}
+SYS=${KYLE_SYS:-/sys} RUN=${KYLE_RUN:-/run}
+# Starts a touch chip's driver if it isn't running: it sometimes fails, and works on another try (up to 5).
+start_chip() {
+  n=0
+  while [ ! -e "$1/driver" ] && [ $n -lt 5 ]; do
+    n=$((n + 1))
+    echo "kyle-kiosk: touch didn't start; starting it again ($n)"
+    echo "$(basename "$1")" 2>/dev/null > "$SYS/bus/i2c/drivers/Goodix-TS/bind" || true
+    [ -e "$1/driver" ] || sleep 1
+  done
+}
+if [ "$1" = --touch ]; then
+  case "$2" in 0|90|180|270) ;; *) echo "kyle-kiosk: --touch 0, 90, 180 or 270" >&2; exit 2 ;; esac
+  touch_rule "$2"
+  for d in $(goodix); do
+    if [ -e "$d/driver" ]; then
+      echo "$(basename "$d")" > "$SYS/bus/i2c/drivers/Goodix-TS/unbind" 2>/dev/null
+      echo "$(basename "$d")" > "$SYS/bus/i2c/drivers/Goodix-TS/bind" 2>/dev/null
+    fi
+    start_chip "$d"
+  done
+  udevadm settle --timeout=5
+  exit 0
+fi
+if [ "$1" = --screen ]; then
+  touch_rule "$(start_turn)"
+  udevadm trigger --action=change --subsystem-match=input
+  for d in $(goodix); do start_chip "$d"; done
+  udevadm settle --timeout=5
+  exit 0
+fi
+# --turn <program>...: inside cage, turns every output by KYLE_ROTATE, or without one only the panels built upright, to
+# landscape. Then becomes the program.
+if [ "$1" = --turn ]; then
+  shift
+  if [ -n "$KYLE_ROTATE" ]; then wlr-randr | sed -n 's/^\([^ ][^ ]*\) .*/\1/p'; else upright; fi |
+    while read -r o; do wlr-randr --output "$o" --transform "${KYLE_ROTATE:-90}"; done
+  exec "$@"
+fi
 if [ "$1" = --policy ]; then
   P=/etc/chromium/policies/managed/kyle.json
   if [ "${KYLE_LOCKDOWN:-on}" = off ]; then rm -f "$P"; exit 0; fi
   ORIGIN=$(printf '%s' "$KYLE_SCREEN_URL" | sed -n 's|^\(https\{0,1\}://[A-Za-z0-9.:-]*\).*|\1|p')
   [ -n "$ORIGIN" ] || { echo "kyle-kiosk: no origin in KYLE_SCREEN_URL; no policy written" >&2; rm -f "$P"; exit 0; }
   install -d -m 755 /etc/chromium/policies/managed
-  printf '{\n  "URLBlocklist": ["*"],\n  "URLAllowlist": ["%s", "file:///usr/local/share/kyle-pi/wifi.html", "about:blank", "about:srcdoc"]\n}\n' "$ORIGIN" > "$P.tmp"
+  printf '{\n  "URLBlocklist": ["*"],\n  "URLAllowlist": ["%s", "file:///usr/local/share/kyle-pi/wifi.html", "file:///usr/local/share/kyle-pi/settings.html", "about:blank", "about:srcdoc"]\n}\n' "$ORIGIN" > "$P.tmp"
   chmod 644 "$P.tmp" && mv "$P.tmp" "$P"
   exit 0
 fi
@@ -29,14 +96,23 @@ K=$(cat /usr/local/share/kyle-pi/VERSION 2>/dev/null || echo 0.6)
 # Feeds (0.9): sense always; mic and camera when a USB mic or webcam is plugged in (the helper restarts us when that changes).
 F=$(/usr/bin/python3 /usr/local/bin/kyle-pi-helper --tokens 2>/dev/null)
 V=$(/usr/bin/chromium --version 2>/dev/null | grep -o '[0-9][0-9]*\.[0-9.]*' | head -1)
-UA="Mozilla/5.0 (X11; Linux $(uname -m)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${V:-156.0.0.0} Safari/537.36 KyleClient/${K} (pi; remote; capture; client; restart; wifi; apps; clock${F:+; $F})"
+UA="Mozilla/5.0 (X11; Linux $(uname -m)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${V:-156.0.0.0} Safari/537.36 KyleClient/${K} (pi; remote; capture; client; restart; wifi; rotate; settings; apps; clock${F:+; $F})"
 # No pointer: a 7-inch touch monitor counts as a mouse, so cage drew an arrow mid-screen. Cage takes its
 # cursors from the theme named default on XCURSOR_PATH: ours is all transparent (install.sh). KYLE_CURSOR=show in
 # /etc/kyle-screen.conf keeps the normal pointer.
 if [ "${KYLE_CURSOR:-hide}" != show ] && [ -d /usr/local/share/kyle-pi/cursors/default ]; then
   export XCURSOR_PATH=/usr/local/share/kyle-pi/cursors XCURSOR_THEME=default XCURSOR_SIZE=24
 fi
-exec /usr/bin/cage -s -- /usr/bin/chromium --kiosk --ozone-platform=wayland --noerrdialogs --disable-infobars --no-first-run \
+# KYLE_ROTATE in /etc/kyle-screen.conf: how far the screen is turned clockwise from upright, seen from the front.
+# Without it a screen stands in landscape: a panel built upright is turned a quarter (its USB-C edge down).
+case "${KYLE_ROTATE:-auto}" in
+  90|180|270) export KYLE_ROTATE; TURN="/usr/local/bin/kyle-kiosk --turn" ;;
+  auto) if [ -n "$(upright)" ]; then TURN="/usr/local/bin/kyle-kiosk --turn"; else TURN=; fi ;;
+  0) TURN= ;;
+  *) echo "kyle-kiosk: KYLE_ROTATE is 0, 90, 180 or 270; not turned" >&2; TURN= ;;
+esac
+# shellcheck disable=SC2086
+exec /usr/bin/cage -s -- $TURN /usr/bin/chromium --kiosk --ozone-platform=wayland --noerrdialogs --disable-infobars --no-first-run \
   --hide-crash-restore-bubble --password-store=basic --disable-features=Translate,MediaRouter --check-for-update-interval=31536000 \
   --disable-pinch --overscroll-history-navigation=0 \
   --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 \

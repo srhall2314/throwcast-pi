@@ -15,7 +15,7 @@ It talks to the kiosk's Chromium over its local debugging port (CDP, 127.0.0.1:9
   screen, in its live session.
 - Native bridge. It gives the page window.KyleNative, as the Android app and Kyle
   Player do. What it runs, as the Android app 0.6 does:
-  - live.look (kyle-display/LIVE_SESSIONS.md, step 4): Chromium's own screenshot,
+  - live.look (live sessions): Chromium's own screenshot,
     posted to /screen/capture as the screen.
   - chime.play: the Android app's three sounds, made here and played over HDMI (aplay).
   - screen.sleep and screen.wake: a black cover over the page (on an OLED that's the
@@ -37,7 +37,7 @@ It talks to the kiosk's Chromium over its local debugging port (CDP, 127.0.0.1:9
   - <module>.* (0.17): device modules (/opt/device-modules, module_host.py): each module's tools, by its name. Declared
     to Kyle while its hardware is there, so an AI calls them with device_action; the answer goes back as the ack's
     result. Their readings go as their streams in a live session, their notices to the owner's Inbox.
-  - app.* (0.8): screen apps, layer 2 (kyle-display/apps/SPEC.md): the source proxy with
+  - app.* (0.8): screen apps, layer 2 (apps/SPEC.md): the source proxy with
     the owner's keys, the app store, tts and the report. Below, "screen apps".
   Anything else, it says it doesn't have. Only the screen page's own frame may call it:
   an app's sandboxed frame inside it is refused. And only the Kyle screen page itself (the screen's address, on
@@ -74,6 +74,8 @@ SCREEN_URL = os.environ.get('KYLE_SCREEN_URL') or release_screen_url()
 SERVER = SCREEN_URL.rsplit('/screen', 1)[0]
 COOKIE = 'kyle_screen'
 WIFI_PAGE = os.environ.get('KYLE_WIFI_PAGE', '/usr/local/share/kyle-pi/wifi.html')
+SETTINGS_PAGE = os.environ.get('KYLE_SETTINGS_PAGE', '/usr/local/share/kyle-pi/settings.html')
+VERSION_FILE = os.environ.get('KYLE_VERSION_FILE', '/usr/local/share/kyle-pi/VERSION')
 
 
 def origin_of(url):
@@ -106,9 +108,23 @@ def page_kind(url, origin=None):
         return None
     if SCREEN_ORIGIN and origin_of(url) == SCREEN_ORIGIN and path_of(url) == SCREEN_PATH:
         return 'screen' if origin is None or origin == SCREEN_ORIGIN else None
-    if url.split('#', 1)[0].split('?', 1)[0] == 'file://' + WIFI_PAGE:
-        return 'wifi' if origin is None or origin.startswith('file:') else None
+    bare = url.split('#', 1)[0].split('?', 1)[0]
+    for kind, path in (('wifi', WIFI_PAGE), ('settings', SETTINGS_PAGE)):
+        if bare == 'file://' + path:
+            return kind if origin is None or origin.startswith('file:') else None
     return None
+
+
+# What each of the Pi's own pages may ask for. Settings › Wi-Fi and Rotate open the Wi-Fi page from the settings page.
+# The screen page may only open Settings: the page's actions change the screen, so only a person at it reaches them.
+LOCAL_PAGE_MODULES = {'wifi': ('wifi',), 'settings': ('settings', 'wifi')}
+SCREEN_MAY = {'settings': ('open',)}
+
+
+def allowed(kind, module, action):
+    if kind == 'screen':
+        return module not in SCREEN_MAY or action in SCREEN_MAY[module]
+    return module in LOCAL_PAGE_MODULES.get(kind, ())
 CHECK_EVERY, HUNG_AFTER, RETRY_EVERY = 5, 20, 15
 STRAY_AFTER = 10  # seconds on a page that isn't ours before the tab is sent back to the screen
 # The monitor's brightness before screen.sleep, so wake (or the next start) puts it back.
@@ -176,23 +192,56 @@ def sound_file(sound):
     return path
 
 
-def audio_device():
-    """The HDMI port the monitor is on (vc4hdmi0 is HDMI-A-1), unless KYLE_AUDIO_DEVICE says."""
+def usb_speaker(asound='/proc/asound'):
+    """The first USB sound card with an output (0.23), by name: a speaker somebody plugged in is there to be used."""
+    for card in sorted(glob.glob(os.path.join(asound, 'card[0-9]*'))):
+        if os.path.exists(os.path.join(card, 'usbid')) and glob.glob(os.path.join(card, 'pcm*p')):
+            try:
+                with open(os.path.join(card, 'id')) as f:
+                    return f.read().strip()
+            except OSError:
+                pass
+    return None
+
+
+def audio_device(drm='/sys/class/drm'):
+    """KYLE_AUDIO_DEVICE if it's set, else a USB speaker, else the HDMI port the monitor is on (vc4hdmi0 is HDMI-A-1)."""
     if os.environ.get('KYLE_AUDIO_DEVICE'):
         return os.environ['KYLE_AUDIO_DEVICE']
+    usb = usb_speaker()
+    if usb:
+        return f'plughw:CARD={usb},DEV=0'
     def connected(port):
-        try:
-            with open(f'/sys/class/drm/card0-HDMI-A-{port}/status') as f:
-                return f.read().strip() == 'connected'
-        except OSError:
-            return False
+        # card0 on a Pi 5, card1 on a Pi 4.
+        for path in glob.glob(os.path.join(drm, f'card*-HDMI-A-{port}', 'status')):
+            try:
+                with open(path) as f:
+                    if f.read().strip() == 'connected':
+                        return True
+            except OSError:
+                pass
+        return False
     return 'hdmi:CARD=vc4hdmi1,DEV=0' if connected(2) and not connected(1) else 'hdmi:CARD=vc4hdmi0,DEV=0'
 
 
 PLAY_LOCK = threading.Lock()  # one sound at a time on the HDMI device (review C19: two at once, "device busy")
 
 
+# When the screen was last in use: a sound (an alarm, a timer) or a live session. kyle-os-update restarts nothing within
+# 30 minutes of it.
+IN_USE = os.environ.get('KYLE_IN_USE', '/var/cache/kyle-pi-helper/in-use')
+
+
+def in_use():
+    try:
+        with open(IN_USE, 'a'):
+            os.utime(IN_USE)
+    except OSError:
+        pass
+
+
 def play(sound):
+    in_use()
     if not PLAY_LOCK.acquire(timeout=10):
         log('chime.play:', sound, 'skipped: another sound is still playing')
         return
@@ -205,7 +254,7 @@ def play(sound):
         PLAY_LOCK.release()
 
 
-# ---- screen power: brightness over DDC/CI, when the monitor answers
+# ---- screen power: the DSI panel's backlight, or brightness over DDC/CI when the monitor answers
 
 def ddc(*args):
     try:
@@ -215,18 +264,50 @@ def ddc(*args):
         return None
 
 
+BACKLIGHTS = '/sys/class/backlight'  # a ribbon-cable (DSI) panel's own backlight, like the Touch Display 2's
+
+
+def panel():
+    """The DSI panel's backlight as (level, max), or None when this Pi has none (an HDMI monitor)."""
+    try:
+        for name in sorted(os.listdir(BACKLIGHTS)):
+            with open(os.path.join(BACKLIGHTS, name, 'brightness')) as f, open(os.path.join(BACKLIGHTS, name, 'max_brightness')) as g:
+                level, top = int(f.read()), int(g.read())
+            if top > 0:
+                return level, top
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def get_level():
+    """The screen's brightness now: the panel's backlight step, else the monitor's over DDC/CI. None: it has neither."""
+    p = panel()
+    if p:
+        return p[0]
+    out = ddc('getvcp', '10', '--brief')  # "VCP 10 C 50 100", after any warnings it prints first
+    line = next((l for l in (out or '').splitlines() if l.startswith('VCP 10 C ')), '')
+    parts = line.split()
+    return int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else None
+
+
+def set_level(level):
+    """True when the screen took it. The panel's file is only writable by root, so kyle-pi-root sets it."""
+    if panel():
+        try:
+            root('backlight.set', {'level': level}, timeout=10)
+            return True
+        except AppError as e:
+            log('backlight:', e)
+            return False
+    return ddc('setvcp', '10', str(level)) is not None
+
+
 def dim():
-    if not os.path.exists(BRIGHTNESS_FILE):
-        out = ddc('getvcp', '10', '--brief')  # "VCP 10 C 50 100", after any warnings it prints first
-        line = next((l for l in (out or '').splitlines() if l.startswith('VCP 10 C ')), '')
-        parts = line.split()
-        if len(parts) < 4 or not parts[3].isdigit():
-            log('screen.sleep: no DDC/CI from the monitor; the cover only')
-            return
-        os.makedirs(os.path.dirname(BRIGHTNESS_FILE), exist_ok=True)
-        with open(BRIGHTNESS_FILE, 'w') as f:
-            f.write(parts[3])
-    ok = ddc('setvcp', '10', '0') is not None
+    if saved_level() is None:
+        log('screen.sleep: this screen has no brightness control; the cover only')
+        return
+    ok = set_level(0)
     log('screen.sleep: brightness 0' if ok else 'screen.sleep: setting the brightness failed; the cover only')
 
 
@@ -236,7 +317,7 @@ def undim():
             level = f.read().strip()
     except OSError:
         return
-    if level.isdigit() and ddc('setvcp', '10', level) is not None:
+    if level.isdigit() and set_level(int(level)):
         log('screen.wake: brightness', level)
         os.remove(BRIGHTNESS_FILE)
     else:
@@ -244,7 +325,7 @@ def undim():
 
 
 def saved_level():
-    """The monitor's own brightness, saved the first time we change it, so wake (or full) puts it back. None: no DDC/CI."""
+    """The screen's own brightness, saved the first time we change it, so wake (or full) puts it back. None: no control."""
     try:
         with open(BRIGHTNESS_FILE) as f:
             v = f.read().strip()
@@ -252,29 +333,33 @@ def saved_level():
             return int(v)
     except OSError:
         pass
-    out = ddc('getvcp', '10', '--brief')
-    line = next((l for l in (out or '').splitlines() if l.startswith('VCP 10 C ')), '')
-    parts = line.split()
-    if len(parts) < 4 or not parts[3].isdigit():
+    level = get_level()
+    if level is None:
         return None
     os.makedirs(os.path.dirname(BRIGHTNESS_FILE), exist_ok=True)
     with open(BRIGHTNESS_FILE, 'w') as f:
-        f.write(parts[3])
-    return int(parts[3])
+        f.write(str(level))
+    return level
 
 
 def set_brightness(level):
-    """A schedule's brightness (display.schedule, 0-100 of the monitor's own level), or None for full. True when DDC did it."""
+    """A schedule's brightness (display.schedule, 0-100), or None for the screen's own level. True when the screen did it.
+    Percent of the monitor's own level over DDC/CI, where a person sets that; of the panel's most on a DSI panel, which
+    has no buttons. A panel stays lit above 0: its lowest step, not off."""
     if level is None:
         if os.path.exists(BRIGHTNESS_FILE):
             undim()
         return True
     base = saved_level()
     if base is None:
-        log('screen.brightness: no DDC/CI from the monitor; the page dims instead')
+        log('screen.brightness: this screen has no brightness control; the page dims instead')
         return False
-    target = max(0, min(base, round(base * level / 100)))
-    ok = ddc('setvcp', '10', str(target)) is not None
+    p = panel()
+    if p:
+        target = max(1, round(p[1] * level / 100)) if level else 0
+    else:
+        target = max(0, min(base, round(base * level / 100)))
+    ok = set_level(target)
     log('screen.brightness:', level, '->', target if ok else 'failed')
     return ok
 
@@ -284,12 +369,31 @@ class Power:
 
     def __init__(self):
         self.asleep = False
-        self.lock = threading.Lock()  # one DDC change at a time, in order
+        self.lock = threading.Lock()  # one brightness change at a time, in order
+        self.waiting = False  # started dimmed, and the page hasn't said yet how bright
+        self.level, self.lift = None, None  # what the page's schedule wants (None: full), and what a status card needs
+
+    def start(self, wait=60):
+        """A run that starts dimmed or asleep (an update at night) leaves the screen so until the page, which knows the
+        schedule, says how bright. One that stays silent (a pairing code, no Kyle) gets the screen's own brightness."""
+        if not os.path.exists(BRIGHTNESS_FILE):
+            return
+        self.waiting = True
+        t = threading.Timer(wait, self.give_up)
+        t.daemon = True
+        t.start()
+
+    def give_up(self):
+        with self.lock:
+            if self.waiting:
+                self.waiting = False
+                undim()
 
     def sleep(self, page):
         self.asleep = True
         page.cover(True)
         with self.lock:
+            self.waiting = False
             if self.asleep:
                 dim()
 
@@ -297,14 +401,27 @@ class Power:
         self.asleep = False
         page.cover(False)
         with self.lock:
+            self.waiting = False
             if not self.asleep:
                 undim()
 
     def brightness(self, level):
         with self.lock:
+            self.waiting = False
+            self.level = level
             if self.asleep:
                 return True  # off hours win; the page sends its brightness again after wake
-            return set_brightness(level)
+            return set_brightness(self.wanted())
+
+    def wanted(self):
+        return self.level if self.level is None or self.lift is None else max(self.level, self.lift)
+
+    def lifted(self, level):
+        """A status card that needs light (a sunrise, an alarm at night) lifts a dimmed screen while it shows; None ends it."""
+        with self.lock:
+            before, self.lift = self.wanted(), level
+            if not self.asleep and not self.waiting and self.wanted() != before:
+                set_brightness(self.wanted())
 
 
 power = Power()
@@ -468,10 +585,11 @@ class Page:
         except Exception:
             return
         name = f"{c.get('module')}.{c.get('action')}"
-        if kind != 'screen' and c.get('module') != 'wifi':
-            # The Wi-Fi page joins networks and goes back to the screen. Nothing else is its to ask.
-            log('Refused', name, 'from the Wi-Fi page')
-            self.reply(p['id'], {'status': 'failed', 'code': 'not_allowed', 'error': f'Only the Kyle screen page can ask for {name}.'})
+        if not allowed(kind, c.get('module'), c.get('action')):
+            # The Wi-Fi page joins networks; the settings page changes this screen's and its modules' settings. Each
+            # goes back to the screen. Nothing else is theirs to ask.
+            log('Refused', name, 'from the', kind, 'page')
+            self.reply(p['id'], {'status': 'failed', 'code': 'not_allowed', 'error': f'The {kind} page can\'t ask for {name}.'})
             return
         if name == 'live.look' and (c.get('args') or {}).get('source') == 'camera':
             self.reply(p['id'], self.camera_look(c['id']))
@@ -494,9 +612,23 @@ class Page:
                     v = status_view.set_mode(a.get('module'), a.get('mode'), a.get('app'))
                 elif c.get('action') == 'dismiss':
                     v = status_view.dismiss(a.get('module'), a.get('job'))
+                    modules.dismissed(a.get('module'), a.get('job'))
                 else:
                     raise AppError('unknown', f'There\'s no {name}.')
                 self.reply(p['id'], {'status': 'done', 'result': v})
+            except AppError as e:
+                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+        elif name == 'display.rotate':
+            try:
+                self.reply(p['id'], {'status': 'done', 'result': rotate.set((c.get('args') or {}).get('degrees'))})
+            except AppError as e:
+                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+        elif c.get('module') == 'modules':
+            a = c.get('args') or {}
+            try:
+                if c.get('action') not in ('add', 'remove'):
+                    raise AppError('unknown', f'There\'s no {name}.')
+                self.reply(p['id'], {'status': 'done', 'result': root(f'modules.{c["action"]}', {'name': a.get('name')}, timeout=90)})
             except AppError as e:
                 self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
         elif c.get('module') in modules.names():
@@ -540,7 +672,7 @@ class Page:
             if power.brightness(level):
                 self.reply(p['id'], {'status': 'done', 'value': {'ddc': True}})
             else:
-                self.reply(p['id'], {'status': 'failed', 'code': 'no_ddc', 'error': 'This monitor has no DDC/CI brightness.'})
+                self.reply(p['id'], {'status': 'failed', 'code': 'no_ddc', 'error': 'This screen has no brightness control.'})
         elif name == 'clock.zone':
             r = set_zone((c.get('args') or {}).get('zone'))
             self.reply(p['id'], r)
@@ -571,13 +703,35 @@ class Page:
             try:
                 if act == 'open':
                     self.reply(p['id'], {'status': 'done'})
-                    self.go(wifi_page_url())
+                    self.go(wifi_page_url(rotate=(c.get('args') or {}).get('view') == 'rotate'))
+                elif act in ('turn', 'keep', 'back'):
+                    self.reply(p['id'], {'status': 'done', 'value': rotate.run(act)})
                 elif act == 'done':
                     self.reply(p['id'], {'status': 'done'})
-                    self.go(SCREEN_URL)
+                    self.go(settings_page_url() if (c.get('args') or {}).get('to') == 'settings' else SCREEN_URL)
                 else:
                     self.reply(p['id'], {'status': 'done', 'value': wifi.run(act, c.get('args') or {})})
             except AppError as e:
+                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+            except Exception as e:
+                log(name, 'failed:', e)
+                self.reply(p['id'], {'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
+        elif c.get('module') == 'settings':
+            # Settings (0.23): the Pi's own page for this screen and its modules. Local, like Wi-Fi: it works offline.
+            act, a = c.get('action'), c.get('args') or {}
+            try:
+                if act == 'open':
+                    self.reply(p['id'], {'status': 'done'})
+                    self.go(settings_page_url())
+                elif act == 'done':
+                    self.reply(p['id'], {'status': 'done'})
+                    self.go(SCREEN_URL)
+                elif act == 'wifi':
+                    self.reply(p['id'], {'status': 'done'})
+                    self.go(wifi_page_url(rotate=a.get('view') == 'rotate', back=True))
+                else:
+                    self.reply(p['id'], {'status': 'done', 'value': settings.run(act, a)})
+            except (AppError, device_module.ToolError) as e:
                 self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
             except Exception as e:
                 log(name, 'failed:', e)
@@ -639,7 +793,7 @@ class Page:
         return {'status': 'done'} if status == 200 else {'status': 'failed', 'error': f'Sending the picture failed: HTTP {status}.'}
 
 
-# ---- screen apps, layer 2 (kyle-display/apps/SPEC.md): the Player's native half for the /screen page's
+# ---- screen apps, layer 2 (apps/SPEC.md): the Player's native half for the /screen page's
 # app host. The page asks over KyleNative (module "app"); the app's own frame can't reach KyleNative at all.
 #
 # - source: the local proxy (SPEC §5). Keys come from Kyle (/screen/keys, by the screen's cookie) into a
@@ -1073,7 +1227,7 @@ def cec_keys(current_page):
 
 def report():
     """What this Pi's Player can do for apps (SPEC §7), for the page's Kyle-Report."""
-    caps = ['user', 'chime', 'input', 'store', 'source']
+    caps = ['user', 'chime', 'input', 'store', 'source', 'module']
     if Speech.engine()[0]:
         caps.insert(1, 'tts')
     inputs = ['keyboard'] + (['remote'] if cec_device()[0] or glob.glob('/dev/cec*') else [])
@@ -1121,6 +1275,16 @@ class Apps:
             return self.proxy.request(a.get('app'), a)
         if action == 'store':
             return self.store.call(a.get('app'), a.get('method'), a.get('args') or {}, a.get('quota_kb'))
+        if action == 'module':  # an app's `module` capability (0.23): the actions the module itself opens to the screen
+            if a.get('guest'):
+                raise AppError('not_allowed', 'A guest\'s app can\'t use this screen\'s devices.')
+            args = a.get('args') or {}
+            if not isinstance(args, dict) or any(isinstance(v, (dict, list)) for v in args.values()):
+                raise AppError('bad_args', 'args is an object of plain values.')
+            try:
+                return modules.screen_run(a.get('module'), a.get('action'), args)
+            except device_module.ToolError as e:
+                raise AppError(e.code, str(e))
         if action == 'tts':
             if a.get('method') == 'stop':
                 self.speech.stop()
@@ -1136,7 +1300,7 @@ apps = Apps()
 
 
 # ---- feeds (0.9): the screen's mic, camera and readings in a live session, the same contract as Kyle Screens on a
-# Mac (kyle-display/LIVE_SESSIONS.md, "Mic" and "Camera and sense"). The page starts them with the session over
+# Mac (Kyle Screens 0.6). The page starts them with the session over
 # KyleNative (modules mic, camera, sense) and shows a button for each; the helper sends what they find to Kyle as
 # live input, as the screen (its cookie). Speech becomes text on the Pi and frames are looked at on the Pi
 # (kyle-pi-feeds, in its own venv): only text, levels and counts leave it, and a still when the agent asks for one.
@@ -1720,6 +1884,7 @@ class Sense:
             if tick % 5 == 0:
                 levels = list(self.mic.levels)
                 self.mic.levels.clear()
+                in_use()
                 r = self.reading(levels)
                 k = self.key(r)
                 if k != last_key or time.time() - last_sent >= 60:
@@ -1741,7 +1906,7 @@ class Sense:
             time.sleep(every)
 
 
-# ---- publish (0.10): live routes (AiBBS lib/display/live-route, throwcast-live). The owner's AI routes this Pi's
+# ---- publish (0.10): live routes (by way of Cloudflare). The owner's AI routes this Pi's
 # camera, or one of its streams (machine: the Pi itself; room: its mic and camera readings), to another screen. Kyle sends
 # live.publish with a pass; a kyle-pi-feeds publish process sends it through Cloudflare (hardware H.264 for video),
 # and this tells Kyle it's up (live route published, with the media Worker's receipt). Media never passes through
@@ -2033,25 +2198,87 @@ def iso_time(t):
 ABILITIES = [{'name': 'chime.play'}, {'name': 'screen.wake'}, {'name': 'screen.sleep'}]
 
 
-PROTOCOL = '1.2'  # the device protocol this Pi speaks (section 16; 1.2: modules' about and instructions)
+PROTOCOL = '1.5'  # the device protocol this Pi speaks (section 16; 1.5: which machine it is, sent before pairing)
+
+
+SERIAL_FILES = ('/proc/device-tree/serial-number', '/sys/firmware/devicetree/base/serial-number')
+
+
+def hardware_id(files=SERIAL_FILES):
+    """Which Pi this is, for Kyle: a hash of the board's serial number, which stays when the card is erased. So a Pi that
+    is set up again comes back as the device it was in its owner's Kyle. None when the board has no serial."""
+    import hashlib
+    for f in files:
+        try:
+            with open(f) as x:
+                serial = x.read().strip('\0 \n').lower()
+        except (OSError, ValueError):
+            continue
+        if re.fullmatch(r'[0-9a-f]{8,32}', serial) and serial.strip('0'):
+            return hashlib.sha256(f'kyle-hardware:pi:{serial}'.encode()).hexdigest()
+    return None
+
+
+def send_hardware(hw, state, cookie=None, post=None):
+    """Tell Kyle which Pi this is, once for each cookie: a new cookie is a new screen to Kyle, until it's paired. Sent
+    before pairing, while the code shows. True when there's nothing left to send."""
+    secret = cookie() if cookie else (apps.page and not apps.page.dead and screen_cookie(apps.page))
+    if not secret:
+        return False
+    if state.get('sent') == secret:
+        return True
+    status, _ = (post or post_action)({'v': 1, 'type': 'hardware', 'id': hw})
+    if status == 200:
+        state['sent'] = secret
+        log('hardware: Kyle knows which Pi this is')
+    # A Kyle that refuses it (an older one) is asked again in a minute; one that wasn't reached, soon.
+    state['wait'] = 0 if status in (0, 200) else 60
+    return status == 200
+
+
+def watch_hardware_id(every=5.0):
+    hw, state = hardware_id(), {}
+    if not hw:
+        log('hardware: this board has no serial number; set up again, it will be a new device')
+        return
+    while True:
+        state['wait'] = 0
+        try:
+            send_hardware(hw, state)
+        except Exception as e:
+            log('hardware:', type(e).__name__)
+        time.sleep(max(every, state['wait']))
+
+
+def declared_modules():
+    """The modules for a declaration, or nothing until the folder has been read: an empty list says there are none."""
+    return {'modules': modules.versions()} if modules.scanned else {}
 
 
 def declared_tools():
     """The tools this Pi gives an AI (device tools v1): its chime and screen power always, and each running device
     module's (0.17)."""
     mods = modules.tools()
-    return ABILITIES + ([STATUS_TOOL] if mods else []) + mods
+    return ABILITIES + [ROTATE_TOOL] + MODULES_TOOLS + ([STATUS_TOOL] if mods else []) + mods
 
 
-def declare_tools(post=None, state={}):
-    """Tell Kyle the tools this Pi has when they change (a module came, went or changed its tools), and once each run
-    (so a list clears what a module left). A declaration replaces the last. True when Kyle has the current list."""
+def current_cookie():
+    """The screen's cookie now, or None. A new one is a new screen to Kyle (paired again), which knows nothing it was told
+    under the last."""
+    return screen_cookie(apps.page) if apps.page and not apps.page.dead else None
+
+
+def declare_tools(post=None, state={}, cookie=current_cookie):
+    """Tell Kyle the tools this Pi has when they change (a module came, went or changed its tools), and once for each
+    run and each cookie (so a list clears what a module left, and a Pi paired again says what it has). A
+    declaration replaces the last. True when Kyle has the current list."""
     post = post or post_screen
     tools = declared_tools()
-    key = (json.dumps(tools, sort_keys=True), json.dumps(modules.versions()))
+    mods = declared_modules()
+    key = (cookie(), json.dumps(tools, sort_keys=True), json.dumps(mods))
     if state.get('sent') == key:
         return True
-    if post({'v': 1, 'type': 'tools', 'tools': tools, 'protocol': PROTOCOL, 'modules': modules.versions()}):
+    if post({'v': 1, 'type': 'tools', 'tools': tools, 'protocol': PROTOCOL, **mods}):
         state['sent'] = key
         log('tools: declared', ', '.join(t['name'] for t in tools) or 'none')
         return True
@@ -2059,13 +2286,16 @@ def declare_tools(post=None, state={}):
 
 
 def watch_tools(every=5.0):
+    began, had = time.monotonic(), False
     while True:
         try:
-            ok = declare_tools()
+            ok = declare_tools() and declare_streams()
         except Exception as e:
             log('tools:', e)
             ok = False
-        time.sleep(every if ok else 60)  # Kyle refused or is out of reach (or doesn't know device tools yet): not every 5 s
+        had = had or ok
+        # Refused or out of reach: not every 5 s for long. A Pi that just started has its network and pairing still to come.
+        time.sleep(every if ok or (not had and time.monotonic() - began < 300) else 60)
 
 
 # What the mic hears, as text (0.16, section 15): lines go up as items of this stream, read as "room: …".
@@ -2079,12 +2309,17 @@ def declared_streams():
     return ([TRANSCRIPT_STREAM] if has_mic else []) + (STREAMS if publish_installed() else []) + modules.streams()
 
 
-def declare_streams(force=False):
-    """Tell Kyle the streams this Pi has, when they changed since it last did (a declaration replaces the last)."""
-    names = [s['name'] for s in declared_streams()]
-    if names and (force or names != getattr(declare_streams, 'sent', None)):
-        if post_screen({'type': 'streams', 'streams': declared_streams(), 'protocol': PROTOCOL, 'modules': modules.versions()}):
-            declare_streams.sent = names
+def declare_streams(force=False, post=None, cookie=current_cookie):
+    """Tell Kyle the streams this Pi has, when they changed since it last did, or it was paired again (a declaration
+    replaces the last). True when Kyle has the current list."""
+    streams = declared_streams()
+    key = (cookie(), [x['name'] for x in streams])
+    if not streams or (not force and key == getattr(declare_streams, 'sent', None)):
+        return True
+    if (post or post_screen)({'type': 'streams', 'streams': streams, 'protocol': PROTOCOL, **declared_modules()}):
+        declare_streams.sent = key
+        return True
+    return False
 
 
 def module_items(post=None, every=5.0):
@@ -2113,7 +2348,8 @@ camera = Camera()
 sense = Sense(mic, camera)
 publisher = Publisher(camera, sense)
 notices = Notices(os.path.join(STATE, 'notices.json'))
-modules = module_host.Host(lambda op, args: root(op, args, timeout=60), log=log, notices=notices)
+modules = module_host.Host(lambda op, args: root(op, args, timeout=60), log=log, notices=notices,
+                           save_rows=lambda module, rows: as_screen('/screen/action', {'v': 1, 'type': 'rows', 'module': module, 'rows': rows}, 30))
 modules.on_unclaimed = lambda: (log('modules: new hardware; checking for our module'), root('update.start', timeout=30))
 
 
@@ -2177,7 +2413,8 @@ class StatusView:
 
     APP_EVERY = 300  # s: a custom view's app is looked up again (a new push changes its address)
 
-    def __init__(self, path, statuses, now=time.time, reading=lambda name: None, find_app=None):
+    def __init__(self, path, statuses, now=time.time, reading=lambda name: None, find_app=None, lift=lambda level: None):
+        self.lift = lift
         self.path, self.statuses, self.now, self.reading = path, statuses, now, reading
         self.find_app = find_app or self.ask_kyle
         self.dismissed, self.ended_at, self.shown, self.sent_at = set(), {}, None, 0
@@ -2260,6 +2497,7 @@ class StatusView:
 
     def tick(self, page):
         card = self.pick()
+        self.lift((card or {}).get('brightness'))
         if not page or page.dead:
             return
         app = None
@@ -2287,7 +2525,7 @@ class StatusView:
             time.sleep(2)
 
 
-status_view = StatusView(os.path.join(STATE, 'status-views.json'), lambda: modules.statuses(), reading=lambda name: modules.reading(name))
+status_view = StatusView(os.path.join(STATE, 'status-views.json'), lambda: modules.statuses(), reading=lambda name: modules.reading(name), lift=power.lifted)
 STATUS_TOOL = {'name': 'status.view', 'about': 'How this screen shows a device module\'s long job (a print) over its board: '
                'takeover (the default: a status view while the job runs, until it\'s finished 10 min or a failure is '
                'tapped away), rotation (20 s every 3 min) or off. A live session always comes first.',
@@ -2297,6 +2535,23 @@ STATUS_TOOL = {'name': 'status.view', 'about': 'How this screen shows a device m
                                 'the Pi\'s own view; "" goes back to the Pi\'s. The app gets board values status (the job\'s status '
                                 'card: title, phase, state, pct, eta_s, lines) and reading (the module\'s latest telemetry), '
                                 'updated as the job goes, read-only.'}}}
+
+
+# Adding and removing our signed modules (library): the owner's AI only; Kyle never sends these on a lease.
+MODULES_TOOLS = [
+    {'name': 'modules.add', 'about': 'Add a module from Kyle\'s library (GET /library on Kyle) to this Pi: it downloads the '
+     'signed module, then its large files, then starts it, which can take minutes. Only when your human asks. Check the '
+     'module\'s own status tool afterwards.',
+     'args': {'name': {'type': 'string', 'description': 'The module\'s name in the library, like "birds".', 'required': True}}},
+    {'name': 'modules.remove', 'about': 'Take a module that came from Kyle\'s library off this Pi (not one the owner put '
+     'there by hand, and not while it\'s busy). Its settings and history stay. Only when your human asks.',
+     'args': {'name': {'type': 'string', 'description': 'The module\'s name.', 'required': True}}},
+]
+
+ROTATE_TOOL = {'name': 'display.rotate', 'about': 'Turn this screen\'s picture (touch follows) and keep it that way, for a '
+               'screen that stands another way. Only when your human asks. People can do it on the screen too: ⋯ › Settings › Rotate.',
+               'args': {'degrees': {'type': 'number', 'required': True, 'description': 'Clockwise from how the panel is built: 0, 90, '
+                                    '180 or 270. The answer says what it was before: add 180 to that for a picture that\'s upside down.'}}}
 
 
 def screen_target():
@@ -2311,10 +2566,46 @@ def screen_target():
 # ---- Wi-Fi (0.13): NetworkManager (nmcli), the Pi OS's own. Scans, joins and says what it's on; the page is ours.
 
 OFFLINE_AFTER = 45  # seconds on Chromium's error page before the Wi-Fi page shows instead
+NO_NETWORK_AFTER = 8  # the same on a new Pi with no network at all: nothing to wait for
+BEEN_ONLINE = os.path.join(os.environ.get('KYLE_PI_STATE', '/var/lib/kyle-pi/screen'), 'been-online')
 
 
-def wifi_page_url(offline=False):
-    return 'file://' + WIFI_PAGE + ('?offline=1' if offline else '')
+def wifi_page_url(offline=False, first=False, rotate=False, back=False):
+    """back: opened from the settings page, so its Done goes back there."""
+    q = ['rotate=1'] if rotate else ['offline=1'] + (['first=1'] if first else []) if offline else []
+    return 'file://' + WIFI_PAGE + ('?' + '&'.join(q + (['back=settings'] if back else [])) if q or back else '')
+
+
+def settings_page_url():
+    return 'file://' + SETTINGS_PAGE
+
+
+def no_network(read=lambda: open('/proc/net/route').read()):
+    """No default route: no Wi-Fi joined and no cable."""
+    try:
+        s = read()
+    except OSError:
+        return False
+    return not any(len(l.split()) > 2 and l.split()[1] == '00000000' for l in s.splitlines()[1:])
+
+
+def offline_after():
+    """A new Pi with no network goes to the Wi-Fi page at once. One that has been online waits: at boot its Wi-Fi
+    takes a few seconds to join."""
+    return NO_NETWORK_AFTER if first_start() and no_network() else OFFLINE_AFTER
+
+
+def first_start():
+    """This Pi has never shown Kyle's screen: the Wi-Fi page welcomes it."""
+    return not os.path.exists(BEEN_ONLINE)
+
+
+def mark_online():
+    if first_start():
+        try:
+            open(BEEN_ONLINE, 'w').close()
+        except OSError as e:
+            log('been-online:', e)
 
 
 # ---- what needs root (0.15): Wi-Fi, the time zone, restart and reset, updates and restarting the kiosk go to
@@ -2335,13 +2626,13 @@ def root(op, args=None, timeout=60, call=None):
 
 
 class Wifi:
-    """wifi.scan, status and join: NetworkManager, through the root service. Whether Kyle answers is said here."""
+    """wifi.scan, status, join and country: NetworkManager, through the root service. Whether Kyle answers is said here."""
 
     def __init__(self, server=None, ask=None):
         self.server, self.ask = server, ask or root
 
     def run(self, action, args):
-        if action not in ('scan', 'status', 'join'):
+        if action not in ('scan', 'status', 'join', 'country'):
             raise AppError('unknown', f'Wi-Fi has no {action}.')
         v = self.ask('wifi.' + action, args, timeout=70)
         if action == 'status':
@@ -2361,6 +2652,192 @@ class Wifi:
 
 
 wifi = Wifi()
+
+
+class Rotate:
+    """Which way up the picture is. By hand (Settings › Rotate, and the Wi-Fi page): a quarter turn at a time, and it goes
+    back by itself unless someone says it looks right. By the owner's AI: set and saved at once."""
+    BACK_AFTER = 20
+
+    def __init__(self, ask=None):
+        self.ask, self.lock, self.was, self.timer = ask or root, threading.Lock(), None, None
+
+    def run(self, action):
+        with self.lock:
+            now = self.ask('display.turn', {}, timeout=15)['degrees']
+            self.stop()
+            if action == 'turn':
+                self.ask('display.turn', {'degrees': (now + 90) % 360}, timeout=15)
+                self.was = now if self.was is None else self.was
+                self.timer = threading.Timer(self.BACK_AFTER, self.late)
+                self.timer.daemon = True
+                self.timer.start()
+                return {'degrees': (now + 90) % 360, 'seconds': self.BACK_AFTER}
+            if action == 'keep':
+                self.was = None
+                return {'degrees': self.ask('display.turn', {'degrees': now, 'save': True}, timeout=15)['degrees']}
+            return self.back(now)
+
+    def set(self, degrees):
+        with self.lock:
+            v = self.ask('display.turn', {'degrees': degrees, 'save': True}, timeout=15)
+            self.stop()
+            self.was = None
+            return v
+
+    def stop(self):
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
+
+    def back(self, now=None):
+        was, self.was = self.was, None
+        if was is None:
+            return {'degrees': now}
+        return {'degrees': self.ask('display.turn', {'degrees': was}, timeout=15)['degrees']}
+
+    def late(self):
+        with self.lock:
+            if self.timer is not threading.current_thread():
+                return  # answered just in time
+            self.timer = None
+            try:
+                self.back()
+                log('Rotate: nobody said it looks right; turned back')
+            except AppError as e:
+                log('Rotate:', e)
+
+
+rotate = Rotate()
+
+
+def screen_brightness():
+    """The screen's own brightness in percent (what it goes back to when no schedule dims it), or None: no control."""
+    base = saved_level() if os.path.exists(BRIGHTNESS_FILE) else get_level()
+    if base is None:
+        return None
+    p = panel()
+    return max(1, min(100, round(base * 100 / p[1]))) if p else max(0, min(100, base))
+
+
+def set_screen_brightness(pct):
+    """Settings › Brightness: the screen's own level. While a schedule dims the screen (night), or it's asleep, it's
+    saved for when that ends; otherwise it shows at once."""
+    p = panel()
+    if p is None and get_level() is None:
+        raise AppError('unavailable', 'This screen has no brightness control.')
+    level = max(1, round(p[1] * pct / 100)) if p else pct
+    with power.lock:
+        if os.path.exists(BRIGHTNESS_FILE):
+            device_module.private_write(BRIGHTNESS_FILE, str(level))
+        if not power.asleep and not power.waiting and power.wanted() is None and not set_level(level):
+            raise AppError('failed', 'The screen didn\'t take it.')
+    return screen_brightness()
+
+
+def pi_version():
+    try:
+        with open(VERSION_FILE) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+class Settings:
+    """The settings page's actions: list (this screen and its modules), set, press, brightness. A module's settings are
+    its module.json settings, read and changed through its own <name>.settings tool, so the page and the owner's AI
+    change the same saved values. A "view" setting is the status view's mode for that module (as status.view sets)."""
+
+    def __init__(self, host=None, views=None, turn=None):
+        self._host, self._views, self.turn = host, views, turn
+
+    @property
+    def host(self):
+        return self._host or modules
+
+    @property
+    def views(self):
+        return self._views or status_view
+
+    def run(self, action, a):
+        if action == 'list':
+            return self.list()
+        if action == 'restart':
+            # Settings › About › Restart: nothing is lost. Reset forgets the owner, so it stays in the screen's menu,
+            # where Kyle lets the screen go first.
+            threading.Thread(target=restart_pi, daemon=True).start()
+            return {'restarting': True}
+        if action == 'brightness':
+            pct = a.get('level')
+            if not isinstance(pct, int) or isinstance(pct, bool) or not 1 <= pct <= 100:
+                raise AppError('bad_args', 'level is 1-100.')
+            return {'brightness': set_screen_brightness(pct)}
+        if action not in ('set', 'press'):
+            raise AppError('unknown', f'Settings has no {action}.')
+        name, items = self.find(a.get('module'))
+        if action == 'set':
+            item = next((i for i in items if i['type'] == 'view' and a.get('key') == 'view'
+                         or i['type'] not in ('button', 'view', 'info') and i['key'] == a.get('key')), None)
+            if not item:
+                raise AppError('bad_args', 'key is one of this module\'s settings.')
+            v = self.check(item, a.get('value'))
+            if item['type'] == 'view':
+                self.views.set_mode(name, v)
+                return {'view': v}
+            return self.host.run(name, 'settings', {item['key']: v}, timeout=30)
+        # A button, or a number's "try" (Play it beside Volume), which gets the number as it stands on the page.
+        act = a.get('action')
+        item = next((i for i in items if act and act in (i.get('action'), i.get('try'))), None)
+        if not item:
+            raise AppError('bad_args', 'action is one of this module\'s buttons.')
+        args = {item['key']: self.check(item, a['value'])} if item.get('try') == act and a.get('value') is not None else {}
+        r = self.host.run(name, act, args, timeout=60)
+        return r if isinstance(r, dict) else {'done': True}
+
+    def find(self, module):
+        for name, title, items in self.host.settings():
+            if name == module:
+                return name, items
+        raise AppError('bad_args', 'module is one of this Pi\'s modules with settings.')
+
+    @staticmethod
+    def check(item, v):
+        t = item['type']
+        if t == 'number':
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or not item['min'] <= v <= item['max']:
+                raise AppError('bad_args', f'{item["label"]} is {item["min"]} to {item["max"]}.')
+        elif t in ('choice', 'view'):
+            if not any(v == c['value'] and type(v) is type(c['value']) for c in item['choices']):
+                raise AppError('bad_args', f'{item["label"]} is one of its choices.')
+        elif t == 'switch':
+            if not isinstance(v, bool):
+                raise AppError('bad_args', f'{item["label"]} is on or off.')
+        else:
+            raise AppError('bad_args', f'{item["label"]} can\'t be set here.')
+        return v
+
+    def list(self):
+        out = []
+        for name, title, items in self.host.settings():
+            try:
+                values, err = self.host.run(name, 'settings', {}, timeout=10) or {}, None
+            except device_module.ToolError as e:
+                values, err = {}, str(e)
+            values = {k: v for k, v in values.items() if isinstance(v, (str, int, float, bool))} if isinstance(values, dict) else {}
+            if any(i['type'] == 'view' for i in items):
+                values['view'] = self.views.modes.get(name, 'takeover')
+            out.append({'module': name, 'title': title, 'items': items, 'values': values, **({'error': err} if err else {})})
+        try:
+            degrees = (self.turn or rotate.ask)('display.turn', {}, timeout=15)['degrees']
+        except (AppError, KeyError, TypeError):
+            degrees = None
+        p = panel()
+        return {'screen': {'brightness': screen_brightness(), 'steps': p[1] if p else 20, 'version': pi_version(), 'name': socket.gethostname(),
+                           'degrees': degrees},
+                'modules': out}
+
+
+settings = Settings()
 
 
 def set_zone(zone, ask=None):
@@ -2389,7 +2866,7 @@ def restart_kiosk(why):
 
 
 def main():
-    undim()  # a sleep the last run left: start awake, as the Android app does
+    power.start()
     page, quiet_since, retried, erroring, astray = None, None, 0, None, None
     threading.Thread(target=cec_keys, args=(lambda: apps.page,), daemon=True).start()
     threading.Thread(target=watch_hardware, daemon=True).start()
@@ -2397,6 +2874,7 @@ def main():
     threading.Thread(target=module_items, daemon=True).start()
     threading.Thread(target=status_view.run, daemon=True).start()
     threading.Thread(target=watch_tools, daemon=True).start()
+    threading.Thread(target=watch_hardware_id, daemon=True).start()
     threading.Thread(target=notices.run, daemon=True).start()
     while True:
         try:
@@ -2425,11 +2903,14 @@ def main():
                 log('The tab left the Kyle screen for', str(origin_of(href) or href)[:80] + '; opening the screen again')
                 astray = None
                 page.go(SCREEN_URL)
-            if on_error and time.time() - erroring > OFFLINE_AFTER and os.path.exists(WIFI_PAGE):
+            if isinstance(href, str) and page_kind(href) == 'screen':
+                mark_online()
+            wait = offline_after() if on_error else None
+            if on_error and time.time() - erroring > wait and os.path.exists(WIFI_PAGE):
                 # Still no Kyle: the Pi's own Wi-Fi page, which goes back to the screen itself once Kyle answers.
-                log('Kyle unreachable for', OFFLINE_AFTER, 's; showing the Wi-Fi page')
+                log('Kyle unreachable for', wait, 's; showing the Wi-Fi page')
                 erroring = None
-                page.go(wifi_page_url(offline=True))
+                page.go(wifi_page_url(offline=True, first=first_start()))
             elif on_error and time.time() - retried > RETRY_EVERY:
                 # Chromium's error page: no network yet at boot, or the server down. Open the screen again.
                 retried = time.time()

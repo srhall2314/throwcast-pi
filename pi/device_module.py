@@ -19,16 +19,21 @@ written in Python, everything the socket needs:
     m.stream({'name': 'thing', 'kind': 'telemetry', 'about': 'Its readings'})
     m.reading = lambda: {'stream': 'thing', 'data': {'temp_c': 21.5}}   # a stream item every 5 s in a live session
     m.busy = lambda: False                            # True: the Pi won't restart or update it now
+    m.keeps_rows('One row per job.', [{'key': 'minutes', 'type': 'number', 'about': 'How long it took'}])
+    m.row('job7', time.time(), {'minutes': 12})       # its log: saved on a Kyle board, if the owner chose one
     m.notice('job7.finished', 'finished', 'Job finished', 'It took 12 min.')   # once, to the owner's Inbox
     m.serve()
 
 The socket (any language can serve it; the Pi only ever calls, it never listens to the module):
 
-    hello                 {contract, name, version, title, about, instructions, tools, streams}
+    hello                 {contract, name, version, title, about, instructions, tools, streams, rows}
     run {action, args}    {ok: true, value} or {ok: false, code, error}
     state                 {busy, rev, reading}; rev changes when tools or streams change (the Pi asks hello again)
     outbox                [{id, event, notice: {title, body, urgency}}], kept by the module until outbox.done
     outbox.done {ids}     the Pi has them (it keeps them until Kyle has them)
+    rows                  [{key, rev, at, fields}], kept by the module until rows.done; the same key again replaces it
+    rows.done {revs}      {key: rev} the Pi saved; a row changed since (another rev) stays
+    dismissed {job}       a person tapped the module's status card away (0.23; a module without it answers an error)
     stop                  make the thing safe (heaters off, motors off); the Pi stops the process after
 
 Every tool a module declares is named "<name>.<action>". Its args use Kyle's device tool shape (type, description,
@@ -42,6 +47,7 @@ module.json:
      "run": ["python3", "main.py"],
      "detect": {"usb": ["1a86:7523", "2341:*"]},          or "always"
      "needs": {"groups": ["dialout"], "network": "none"}, network: none, lan or internet
+     "screen": ["days", "stop"],                           actions the owner's apps on this screen may call (0.23)
      "packages": ["prusa-slicer"],                         Debian packages the Pi installs when the module first runs
      "sandbox": {"slice": {"exec": "/usr/bin/prusa-slicer", "memory_mb": 1400, "timeout_s": 900}}}
 
@@ -60,7 +66,11 @@ NAME = re.compile(r'^[a-z][a-z0-9_]{0,28}$')          # the tool prefix; the use
 SEMVER = re.compile(r'^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}([-+][0-9A-Za-z.-]{1,40})?$')
 USB_ID = re.compile(r'^[0-9a-f]{4}:([0-9a-f]{4}|\*)$')
 PACKAGE = re.compile(r'^[a-z0-9][a-z0-9+.-]{1,60}$')
+ROW_KEY = re.compile(r'^[A-Za-z0-9_.:-]{1,120}$')
 JOB = re.compile(r'^[a-z][a-z0-9_]{0,29}$')
+FILE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$')
+SHA256 = re.compile(r'^[0-9a-f]{64}$')
+MAX_FILES, MAX_FILE_BYTES, MAX_FILES_BYTES = 16, 1024 ** 3, 2 * 1024 ** 3   # large downloads a module names (files)
 GROUPS = {'dialout', 'gpio', 'i2c', 'spi', 'video', 'audio', 'plugdev', 'input'}
 NETWORK = ('none', 'lan', 'internet')
 ABOUT_MAX, INSTRUCTIONS_MAX = 200, 2000     # a module's own words for an AI (protocol 1.2)
@@ -74,6 +84,65 @@ MAX_FDS = 4
 
 class ManifestError(Exception):
     pass
+
+
+SETTING_TYPES = ('number', 'choice', 'switch', 'button', 'view', 'info')
+MAX_SETTINGS = 6
+
+
+def read_settings(v):
+    """module.json's settings: what the screen's Settings page shows for this module, drawn by the Pi. The module's own
+    tool <name>.settings answers {} with the values by key, and {key: value} sets one. Types: number (a slider: min, max,
+    step, unit, and try: an action a "Play it" button runs with {key: the slider's value}), choice (2-4 buttons), switch
+    (on or off), button (runs action), view (how the screen shows the module's long job: the status view), info (a
+    value shown, never set). Checked: a list, or ManifestError."""
+    if not isinstance(v, list) or len(v) > MAX_SETTINGS:
+        raise ManifestError(f'settings is a list of up to {MAX_SETTINGS}.')
+    out, keys = [], set()
+    for i, s in enumerate(v):
+        at = f'settings[{i}]'
+        if not isinstance(s, dict) or s.get('type') not in SETTING_TYPES:
+            raise ManifestError(f'{at}.type is one of {", ".join(SETTING_TYPES)}.')
+        t = s['type']
+        label = s.get('label')
+        if not isinstance(label, str) or not 0 < len(label.strip()) <= 24:
+            raise ManifestError(f'{at}.label is a few words, up to 24 characters.')
+        item = {'type': t, 'label': label.strip()}
+        if t == 'button':
+            if not isinstance(s.get('action'), str) or not NAME.match(s['action']):
+                raise ManifestError(f'{at}.action is one of this module\'s actions, which the button runs.')
+            item['action'] = s['action']
+        elif t != 'view':
+            key = s.get('key')
+            if not isinstance(key, str) or not NAME.match(key) or key in keys:
+                raise ManifestError(f'{at}.key is the setting\'s name in the settings tool, different for each.')
+            keys.add(key)
+            item['key'] = key
+        if t == 'number':
+            lo, hi, step = s.get('min'), s.get('max'), s.get('step', 1)
+            nums = (lo, hi, step)
+            if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in nums) or not lo < hi or not 0 < step <= hi - lo:
+                raise ManifestError(f'{at} is a number: min, max and step, min under max.')
+            item.update(min=lo, max=hi, step=step)
+            if s.get('unit') is not None:
+                item['unit'] = str(s['unit'])[:8]
+            if s.get('try') is not None:
+                if not isinstance(s['try'], str) or not NAME.match(s['try']):
+                    raise ManifestError(f'{at}.try is one of this module\'s actions, run by a button beside it.')
+                item['try'] = s['try']
+        elif t in ('choice', 'view'):
+            ch = s.get('choices')
+            if t == 'view' and ch is None:
+                ch = [{'value': 'takeover', 'label': 'Full screen'}, {'value': 'rotation', 'label': 'Shared'}, {'value': 'off', 'label': 'Off'}]
+            if not isinstance(ch, list) or not 2 <= len(ch) <= 4 or not all(
+                    isinstance(c, dict) and isinstance(c.get('label'), str) and 0 < len(c['label']) <= 14
+                    and isinstance(c.get('value'), (str, int, float, bool)) for c in ch):
+                raise ManifestError(f'{at}.choices is 2 to 4 of {{"value", "label"}}, labels up to 14 characters.')
+            if t == 'view' and {c['value'] for c in ch} - {'takeover', 'rotation', 'off'}:
+                raise ManifestError(f'{at}: a view\'s choices are takeover, rotation and off.')
+            item['choices'] = [{'value': c['value'], 'label': c['label']} for c in ch]
+        out.append(item)
+    return out
 
 
 def read_manifest(folder):
@@ -134,6 +203,27 @@ def read_manifest(folder):
         if not isinstance(mem, int) or not 16 <= mem <= 2048 or not isinstance(secs, int) or not 1 <= secs <= 3600:
             raise ManifestError(f'sandbox.{job}: memory_mb 16-2048, timeout_s 1-3600.')
         jobs[job] = {'exec': j['exec'], 'memory_mb': mem, 'timeout_s': secs}
+    screen = m.get('screen') or []
+    if not isinstance(screen, list) or len(screen) > 32 or not all(isinstance(x, str) and NAME.match(x) for x in screen):
+        raise ManifestError('screen is a list of this module\'s actions, like ["status"], that apps on the screen may call.')
+    files = m.get('files') or []
+    if not isinstance(files, list) or len(files) > MAX_FILES:
+        raise ManifestError(f'files is a list, up to {MAX_FILES}.')
+    seen, total, clean = set(), 0, []
+    for f in files:
+        ok = isinstance(f, dict) and isinstance(f.get('name'), str) and FILE_NAME.match(f['name']) and f['name'] not in seen \
+            and isinstance(f.get('url'), str) and f['url'].startswith('https://') and len(f['url']) <= 1000 \
+            and not any(c.isspace() for c in f['url']) \
+            and isinstance(f.get('bytes'), int) and not isinstance(f['bytes'], bool) and 0 < f['bytes'] <= MAX_FILE_BYTES \
+            and isinstance(f.get('sha256'), str) and SHA256.match(f['sha256'].lower()) and isinstance(f.get('optional', False), bool)
+        if not ok:
+            raise ManifestError('Each of files is {"name", "url" (https), "bytes", "sha256"}, names different, up to 1 GB each.')
+        seen.add(f['name'])
+        total += f['bytes']
+        clean.append({'name': f['name'], 'url': f['url'], 'bytes': f['bytes'], 'sha256': f['sha256'].lower(),
+                      'license': str(f.get('license') or '')[:40], **({'optional': True} if f.get('optional') else {})})
+    if total > MAX_FILES_BYTES:
+        raise ManifestError('files come to over 2 GB.')
     for k, n in (('about', ABOUT_MAX), ('instructions', INSTRUCTIONS_MAX)):
         if m.get(k) is not None and (not isinstance(m[k], str) or len(m[k].strip()) > n):
             raise ManifestError(f'{k} is text, up to {n} characters.')
@@ -141,7 +231,10 @@ def read_manifest(folder):
     return {'contract': CONTRACT, 'name': name, 'version': m['version'], 'title': text('title', 80) or name,
             'about': ' '.join(str(m.get('about') or '').split()), 'instructions': str(m.get('instructions') or '').strip(),
             'author': text('author', 80), 'license': text('license', 40), 'run': run, 'detect': detect,
-            'needs': {'groups': sorted(set(groups)), 'network': network}, 'packages': packages, 'sandbox': jobs}
+            'needs': {'groups': sorted(set(groups)), 'network': network}, 'packages': packages, 'sandbox': jobs,
+            'screen': sorted(set(screen)),
+            'settings': read_settings(m['settings']) if m.get('settings') is not None else [],
+            'files': clean}
 
 
 # ---- the socket: one JSON line each way, the caller known from the kernel (SO_PEERCRED)
@@ -271,7 +364,8 @@ PHASES = ('running', 'paused', 'finished', 'failed')
 def clean_status(st):
     """A module's status card, as the screen shows it over its board while a long job runs (0.18), or None.
     {job: id of this run, title, phase: running|paused|finished|failed, state: a word or two, pct: 0-100,
-     lines: [{label, value}] (up to 6), eta_s, note}. Plain text only: the Pi draws it with its own template."""
+     lines: [{label, value}] (up to 6), eta_s, note, brightness: 0-100 the screen needs while it shows (a dimmed
+     screen is lifted to it, never lowered)}. Plain text only: the Pi draws it with its own template."""
     if not isinstance(st, dict) or st.get('phase') not in PHASES:
         return None
     def text(v, n):
@@ -282,6 +376,9 @@ def clean_status(st):
     out['pct'] = round(max(0.0, min(100.0, float(pct))), 1) if isinstance(pct, (int, float)) and not isinstance(pct, bool) else None
     eta = st.get('eta_s')
     out['eta_s'] = int(eta) if isinstance(eta, (int, float)) and not isinstance(eta, bool) and 0 <= eta < 10 ** 7 else None
+    bright = st.get('brightness')
+    if isinstance(bright, (int, float)) and not isinstance(bright, bool):
+        out['brightness'] = int(max(0, min(100, bright)))
     lines = st.get('lines') if isinstance(st.get('lines'), list) else []
     out['lines'] = [{'label': text(x.get('label'), 30) or '', 'value': text(x.get('value'), 40) or ''}
                     for x in lines[:6] if isinstance(x, dict)]
@@ -363,6 +460,50 @@ class Outbox:
             private_write(self.path, json.dumps(self.items))
 
 
+class Rows:
+    """The module's log, on its way to a Kyle board: the newest state of each row, kept on disk until the Pi has saved
+    it. Only the last KEEP wait: with no board chosen, the oldest go."""
+    KEEP = 1000
+
+    def __init__(self, path):
+        self.path, self.lock = path, threading.Lock()
+        self.rows = {}
+        try:
+            with open(path) as f:
+                self.rows = {k: r for k, r in json.load(f).items() if isinstance(r, dict) and 'rev' in r and 'fields' in r}
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def put(self, key, at, fields, kind=None):
+        if not isinstance(key, str) or not ROW_KEY.match(key):
+            raise ValueError('A row\'s key is letters, digits and . : _ -, up to 120.')
+        with self.lock:
+            self.rows.pop(key, None)
+            self.rows[key] = {'rev': os.urandom(6).hex(), 'at': utc(at), **({'kind': kind} if kind else {}), 'fields': fields}
+            while len(self.rows) > self.KEEP:
+                del self.rows[next(iter(self.rows))]
+            self._save()
+
+    def list(self, most=50):
+        with self.lock:
+            return [{'key': k, **r} for k, r in list(self.rows.items())[:most]]
+
+    def done(self, revs):
+        with self.lock:
+            for k, rev in revs.items():
+                if k in self.rows and self.rows[k]['rev'] == rev:
+                    del self.rows[k]
+            self._save()
+
+    def _save(self):
+        if self.path:
+            private_write(self.path, json.dumps(self.rows))
+
+
+def utc(t):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+
+
 class Module:
     def __init__(self, folder=None, state=None, socket_path=None, root_socket=None):
         self.folder = folder or os.environ.get('DEVICE_MODULE_DIR') or os.getcwd()
@@ -372,19 +513,30 @@ class Module:
         self.socket_path = socket_path or os.environ.get('DEVICE_MODULE_SOCKET') or os.path.join(self.state_dir, 'module.sock')
         self.root_socket = root_socket or os.environ.get('DEVICE_ROOT_SOCKET', '/run/kyle-pi-root/root.sock')
         os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+        # The manifest's files: the Pi fetches and checks them before the module starts (the module needs no network).
+        self.files_dir = os.environ.get('DEVICE_MODULE_FILES') or os.path.join(self.state_dir, 'files')
         self.tools, self.handlers, self.streams = [], {}, []
         self.reading = lambda: None
         self.busy = lambda: False
         self.status = lambda: None      # a long job's status card for the screen (clean_status), or None
         self.available = lambda: True   # False: no tools declared (the thing isn't answering)
         self.on_stop = lambda: None
+        self.on_dismiss = lambda job: None  # a person tapped the status card away
         self.rev = 0
         self.outbox = Outbox(os.path.join(self.state_dir, 'outbox.json'))
+        self.rows = Rows(os.path.join(self.state_dir, 'rows.json'))
+        self.rows_about = None
         self.callers = {'kyle-helper', 'root'}
         # device-module-dev (a maker's tester, run as the maker): it names its own user so the module answers it.
         # The Pi's unit never sets this.
         if os.environ.get('DEVICE_MODULE_DEV_CALLER'):
             self.callers.add(os.environ['DEVICE_MODULE_DEV_CALLER'])
+
+    def file(self, name):
+        """The path of one of the manifest's files (the Pi checked its SHA-256 when it fetched it)."""
+        if name not in {f['name'] for f in self.manifest['files']}:
+            raise KeyError(f'{name} isn\'t one of module.json\'s files.')
+        return os.path.join(self.files_dir, name)
 
     def tool(self, action, about, args=None, ttl=30, name=None):
         """Declare a tool "<name>.<action>" and its handler: fn(args) -> JSON-able value, or raise ToolError."""
@@ -410,6 +562,17 @@ class Module:
 
     def notice(self, nid, event, title, body, urgency='normal'):
         self.outbox.add(nid, event, title, body, urgency)
+
+    def keeps_rows(self, about, fields):
+        """What this module's rows hold, for the AI that makes a board for them: fields [{key, type, about}], type text,
+        number, boolean, date, datetime or list."""
+        self.rows_about = {'about': about, 'fields': fields}
+        self.changed()
+
+    def row(self, key, at, fields, kind=None):
+        """Log a row: key is its own id (the same key again changes it), at is Unix seconds. The Pi saves it on the board
+        the owner chose for this module; until they choose one it waits here."""
+        self.rows.put(key, at, fields, kind)
 
     def sandbox(self, job, args, files, timeout=None):
         """Run the manifest's sandbox job on files [(fd, name, 'r'|'w')]; args are strings (paths only under /work/).
@@ -442,6 +605,7 @@ class Module:
                                           'title': self.manifest['title'], 'about': self.manifest['about'],
                                           'instructions': self.manifest['instructions'],
                                           'tools': list(self.tools) if up else [], 'streams': list(self.streams) if up else [],
+                                          **({'rows': self.rows_about} if self.rows_about else {}),
                                           'rev': self._rev()}}
         if op == 'run':
             fn = self.handlers.get(msg.get('action'))
@@ -471,6 +635,16 @@ class Module:
             if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
                 raise IPCError('bad_args', 'ids is a list of notice ids.')
             self.outbox.done(ids)
+            return {'ok': True, 'value': None}
+        if op == 'rows':
+            return {'ok': True, 'value': self.rows.list()}
+        if op == 'rows.done':
+            if not isinstance(msg.get('revs'), dict):
+                raise IPCError('bad_args', 'revs is {key: rev}.')
+            self.rows.done(msg['revs'])
+            return {'ok': True, 'value': None}
+        if op == 'dismissed':
+            self._safe(lambda: self.on_dismiss(str(msg.get('job') or '')), None)
             return {'ok': True, 'value': None}
         if op == 'stop':
             self._safe(self.on_stop, None)

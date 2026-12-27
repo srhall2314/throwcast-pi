@@ -59,5 +59,31 @@ class AFile(unittest.TestCase):
         self.assertIn('toy.sum: The SHA-256 of a file.', out.getvalue())
 
 
+class Files(unittest.TestCase):
+    def test_files_are_fetched_checked_and_found(self):
+        import hashlib, urllib.request
+        from unittest import mock
+        body = b'weights'
+        folder = os.path.join(tempfile.mkdtemp(), 'toy')
+        os.makedirs(folder)
+        files = [{'name': 'w.bin', 'url': 'https://example.org/w.bin', 'bytes': len(body), 'sha256': hashlib.sha256(body).hexdigest()}]
+        with open(os.path.join(folder, 'module.json'), 'w') as f:
+            json.dump({'contract': 1, 'name': 'toy', 'version': '1.0.0', 'run': [sys.executable, 'main.py'], 'files': files}, f)
+        with open(os.path.join(folder, 'main.py'), 'w') as f:
+            f.write('import device_module as dm\nm = dm.Module()\n'
+                    "@m.tool('size', 'Its file.')\ndef s(a):\n    return {'bytes': len(open(m.file('w.bin'), 'rb').read())}\nm.serve()\n")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            with mock.patch.object(urllib.request, 'urlopen', lambda *a, **k: io.BytesIO(b'wrong!!')):
+                self.assertEqual(dev.main(['files', folder]), 1)
+            self.assertFalse(os.path.exists(os.path.join(folder, '.dev-state', 'files', 'w.bin')))
+            self.assertEqual(dev.main(['check', folder]), 0)
+            self.assertIn('files not fetched here: w.bin', out.getvalue())
+            with mock.patch.object(urllib.request, 'urlopen', lambda *a, **k: io.BytesIO(body)):
+                self.assertEqual(dev.main(['files', folder]), 0)
+            self.assertEqual(dev.main(['call', folder, 'size']), 0)
+        self.assertIn('"bytes": 7', out.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main()

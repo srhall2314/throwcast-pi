@@ -1,7 +1,7 @@
 {
   "contract": 1,
   "name": "printer",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "title": "3D printer (Marlin over USB serial)",
   "about": "A 3D printer on USB serial (Marlin): status and history, files, upload, slice, print, pause, resume, cancel, preheat, cooldown.",
   "instructions": "Start with printer.status: offline means the printer isn't connected or is off; otherwise it says what it is doing, its temperatures and the job. Give since (the cursor from your last answer) to get what happened while nobody asked.\n\nTo print: send the file with send_file and pass its id to printer.upload (or give upload a public https url). G-code is checked and ready; an STL or 3MF needs printer.slice first, which makes G-code. printer.files lists what is on the Pi. printer.print needs confirm_bed_clear true, and only a person at the printer can say the bed is clear and filament is loaded: ask them; never set it yourself. Then follow the print with printer.status.\n\nprinter.pause keeps the nozzle hot; printer.resume carries on. printer.cancel can't be resumed. printer.preheat turns itself off when no print follows; printer.cooldown turns the heat off now. Upload and slice may answer \"downloading\" or \"slicing\" and finish in the background: check printer.files.\n\nThe printer has no camera of its own, so this module can't see the print. If the device has a camera, Kyle doesn't know where it points: look at a still before you say anything about the print. The printer stream sends its state and temperatures in a live session.",
@@ -11,5 +11,10 @@
   "detect": { "usb": ["1a86:7523"] },
   "needs": { "groups": ["dialout"], "network": "internet" },
   "packages": ["prusa-slicer"],
+  "settings": [
+    {"type": "view", "label": "Show a print"},
+    {"type": "choice", "key": "idle_heat_minutes", "label": "Heat off when idle", "choices": [{"value": 5, "label": "5 min"}, {"value": 10, "label": "10 min"}, {"value": 20, "label": "20 min"}]},
+    {"type": "info", "key": "printer", "label": "Printer"}
+  ],
   "sandbox": { "slice": { "exec": "/usr/bin/prusa-slicer", "memory_mb": 1400, "timeout_s": 900 } }
 }

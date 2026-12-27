@@ -1,0 +1,17 @@
+{
+  "kyle_app": 1,
+  "id": "recent-birds",
+  "name": "Recent birds",
+  "version": "0.3.0",
+  "description": "A slide with the last birds the birds module heard in the last 24 hours, from its log on a board of yours.",
+  "design": { "width": 1280, "height": 744 },
+  "inputs": ["touch", "remote", "none"],
+  "domains": ["img.trykyle.com", "fonts.gstatic.com"],
+  "capabilities": {
+    "store": {},
+    "source": {
+      "bird_log": { "hosts": ["artifact.instantcontext.ai"], "auth": { "in": "header", "name": "Authorization", "prefix": "Bearer " }, "ttl": 300, "rate": "60/hour" },
+      "bird_pictures": { "hosts": ["artifact.instantcontext.ai"], "auth": { "in": "header", "name": "Authorization", "prefix": "Bearer " }, "ttl": 600, "rate": "60/hour" }
+    }
+  }
+}

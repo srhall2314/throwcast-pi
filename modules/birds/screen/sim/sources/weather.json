@@ -1,0 +1,106 @@
+{
+  "GET /data/2.5/weather": {
+    "status": 200,
+    "body": {
+      "name": "Toronto",
+      "timezone": -18000,
+      "main": {
+        "temp": 3.6,
+        "feels_like": -0.8,
+        "humidity": 71
+      },
+      "wind": {
+        "speed": 5.2
+      },
+      "weather": [
+        {
+          "icon": "04d",
+          "description": "broken clouds"
+        }
+      ],
+      "sys": {
+        "sunrise": 1796904600,
+        "sunset": 1796940000
+      }
+    }
+  },
+  "GET /data/2.5/forecast": {
+    "status": 200,
+    "body": {
+      "list": [
+        {
+          "dt": 1796925600,
+          "main": {
+            "temp": 4.2
+          },
+          "weather": [
+            {
+              "icon": "04d",
+              "description": "broken clouds"
+            }
+          ]
+        },
+        {
+          "dt": 1796936400,
+          "main": {
+            "temp": 5.1
+          },
+          "weather": [
+            {
+              "icon": "03d",
+              "description": "scattered clouds"
+            }
+          ]
+        },
+        {
+          "dt": 1796947200,
+          "main": {
+            "temp": 3.8
+          },
+          "weather": [
+            {
+              "icon": "10d",
+              "description": "light rain"
+            }
+          ]
+        },
+        {
+          "dt": 1796958000,
+          "main": {
+            "temp": 2.0
+          },
+          "weather": [
+            {
+              "icon": "10n",
+              "description": "light rain"
+            }
+          ]
+        },
+        {
+          "dt": 1796968800,
+          "main": {
+            "temp": 0.6
+          },
+          "weather": [
+            {
+              "icon": "04n",
+              "description": "overcast"
+            }
+          ]
+        },
+        {
+          "dt": 1796979600,
+          "main": {
+            "temp": -0.4
+          },
+          "weather": [
+            {
+              "icon": "13n",
+              "description": "light snow"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

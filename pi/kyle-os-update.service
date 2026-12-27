@@ -1,0 +1,12 @@
+[Unit]
+Description=Kyle screen: system and browser updates (kyle-os-update)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kyle-os-update
+# The screen comes first: a small Pi unpacks a new Chromium for minutes.
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=2h

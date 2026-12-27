@@ -55,6 +55,14 @@ class PageKind(unittest.TestCase):
         for url in ('file:///tmp/wifi.html', WIFI + '/../x', 'file:///usr/local/share/kyle-pi/wifi.html.evil', 'file:///etc/passwd'):
             self.assertIsNone(h.page_kind(url), url)
 
+    def test_the_settings_file(self):
+        s = 'file:///usr/local/share/kyle-pi/settings.html'
+        self.assertEqual(h.page_kind(s), 'settings')
+        self.assertEqual(h.page_kind(s, 'file://'), 'settings')
+        self.assertIsNone(h.page_kind(s, KYLE))
+        for url in ('file:///tmp/settings.html', s + '.evil', s + '/../wifi.html'):
+            self.assertIsNone(h.page_kind(url), url)
+
     def test_the_documents_own_origin_must_agree(self):
         self.assertEqual(h.page_kind(KYLE + '/screen', KYLE), 'screen')
         # A sandboxed copy of the address has an opaque origin.
@@ -163,6 +171,48 @@ class WifiPageScope(unittest.TestCase):
         p.command(json.dumps({'id': 'r', 'command': json.dumps({'id': 'c', 'module': 'wifi', 'action': 'done', 'args': {}})}), 'wifi')
         self.assertEqual(replies, [{'status': 'done'}])
         self.assertEqual(went, [h.SCREEN_URL])
+
+
+class SettingsPageScope(unittest.TestCase):
+    """Page.command: the settings page asks for settings.* and wifi.*; the screen page only opens it."""
+
+    def page(self):
+        p = h.Page.__new__(h.Page)
+        p.replies, p.went = [], []
+        p.reply = lambda rid, r: p.replies.append(r)
+        p.go = lambda url: p.went.append(url)
+        return p
+
+    def ask(self, p, module, action, kind, args=None):
+        p.command(json.dumps({'id': 'r', 'command': json.dumps({'id': 'c', 'module': module, 'action': action, 'args': args or {}})}), kind)
+        return p.replies[-1]
+
+    def test_settings_page(self):
+        p = self.page()
+        for module, action in (('client', 'reset'), ('client', 'restart'), ('printer', 'print'), ('app', 'source'), ('screen', 'sleep'), ('display', 'rotate')):
+            self.assertEqual(self.ask(p, module, action, 'settings').get('code'), 'not_allowed', (module, action))
+        self.assertEqual(self.ask(p, 'settings', 'done', 'settings'), {'status': 'done'})
+        self.assertEqual(p.went[-1], h.SCREEN_URL)
+        self.ask(p, 'settings', 'wifi', 'settings', {'view': 'rotate'})
+        self.assertTrue(p.went[-1].endswith('wifi.html?rotate=1&back=settings'), p.went[-1])
+        self.ask(p, 'settings', 'wifi', 'settings')
+        self.assertTrue(p.went[-1].endswith('wifi.html?back=settings'), p.went[-1])
+        self.assertEqual(self.ask(p, 'settings', 'nosuch', 'settings').get('code'), 'unknown')
+
+    def test_wifi_page_goes_back_to_settings_only_when_asked(self):
+        p = self.page()
+        self.ask(p, 'wifi', 'done', 'wifi', {'to': 'settings'})
+        self.assertEqual(p.went[-1], h.settings_page_url())
+        self.ask(p, 'wifi', 'done', 'wifi')
+        self.assertEqual(p.went[-1], h.SCREEN_URL)
+        self.assertEqual(self.ask(p, 'settings', 'open', 'wifi').get('code'), 'not_allowed')
+
+    def test_screen_page_only_opens_settings(self):
+        p = self.page()
+        for action in ('set', 'press', 'restart', 'brightness', 'list'):
+            self.assertEqual(self.ask(p, 'settings', action, 'screen').get('code'), 'not_allowed', action)
+        self.assertEqual(self.ask(p, 'settings', 'open', 'screen'), {'status': 'done'})
+        self.assertEqual(p.went, [h.settings_page_url()])
 
 
 CHROME = os.environ.get('KYLE_TEST_CHROME')
@@ -279,7 +329,7 @@ class RealBrowser(unittest.TestCase):
 
     def test_5_the_wifi_file_gets_wifi_only(self):
         self.go('file://' + self.wifi)
-        self.assertRegex(self.ask('client'), r'^answered: Only the Kyle screen page')
+        self.assertRegex(self.ask('client'), r'^answered: The wifi page can')
         self.assertEqual(self.ran[-1], ('client', 'wifi'))
 
     def test_6_back_on_the_screen_it_works_again(self):
