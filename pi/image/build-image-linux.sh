@@ -26,8 +26,9 @@ V=$(g show HEAD:pi/VERSION) COMMIT=$(g rev-parse --short HEAD)
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd); IMG=$OUT/kyle-pi-$V.img
 [ ! -e "$IMG" ] || die "$IMG is already there; move it away first"
 
-W=$(mktemp -d "$OUT/build.XXXXXX") LOOP=
+W=$(mktemp -d "$OUT/build.XXXXXX") LOOP= USERNS=/proc/sys/kernel/apparmor_restrict_unprivileged_userns NS_WAS=
 cleanup() {
+  [ -z "$NS_WAS" ] || echo "$NS_WAS" > $USERNS
   machinectl terminate pi 2>/dev/null || true
   for m in /mnt/pi /mnt/run /mnt/fw /mnt/lo; do umount -R $m 2>/dev/null || true; done
   [ -z "$LOOP" ] || losetup -d "$LOOP" 2>/dev/null || true
@@ -53,10 +54,13 @@ if [ -n "$TEST" ]; then
   say "Boot-testing with no network"
   LOOP=$(losetup -rfP --show "$W/kyle.img")   # read only: the test can't change what ships
   mkdir -p "$OUT/test-customer"
+  # Ubuntu keeps programs without a profile of its own from making user namespaces, and Chromium's sandbox is made of
+  # them. The Pi has no such rule, so this machine doesn't either while the copy runs.
+  [ ! -e $USERNS ] || { NS_WAS=$(cat $USERNS); echo 0 > $USERNS; }
   bash "$HERE/vm/boot-test.sh" "$LOOP" customer "$V" "$OUT/test-customer" > "$OUT/test-customer.log" 2>&1 || true
   grep '^CHECK ' "$OUT/test-customer.log" || true
   grep -q '^TEST_DONE$' "$OUT/test-customer.log" && ! grep -q '^CHECK FAIL' "$OUT/test-customer.log" \
-    || { tail -40 "$OUT/test-customer.log" >&2; die "the boot test failed; no image was written"; }
+    || { tail -40 "$OUT/test-customer.log" >&2; grep -aE 'kyle-(screen|kiosk)|cage|chrom' "$OUT/test-customer/journal.txt" | cut -c1-240 | head -60 >&2; die "the boot test failed; no image was written"; }
 fi
 
 machinectl terminate pi 2>/dev/null || true; sleep 2

@@ -16,7 +16,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Version
         run: |
           V=$(cat pi/VERSION); TAG=image-$V
@@ -52,4 +52,4 @@ jobs:
           gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
           { cat "kyle-pi-$V.img.txt"; echo; echo "SHA-256 of kyle-pi-$V.img.xz: $(cut -d' ' -f1 "kyle-pi-$V.img.xz.sha256")"; } > notes.txt
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Kyle Pi card image $V" --notes-file notes.txt \
-            "kyle-pi-$V.img.xz" "kyle-pi-$V.img.xz.sha256" kyle-pi.rpi-imager-manifest
+            "kyle-pi-$V.img.xz" "kyle-pi-$V.img.xz.sha256" kyle-pi.rpi-imager-manifest test-customer/screen.png
