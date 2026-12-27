@@ -14,24 +14,23 @@ WHITES = {'warm': 2700, 'white': 4000, 'daylight': 5000}
 
 DEFAULT_NAME = 'Birdsong sunrise'
 DEFAULT = {
-    'minutes': 25,
-    'light': [{'minute': 0, 'brightness': 1, 'color': 'deep red'}, {'minute': 8, 'brightness': 4, 'color': 'orange'},
-              {'minute': 15, 'brightness': 14, 'color': 'amber'}, {'minute': 20, 'brightness': 33, 'color': 'warm'},
-              {'minute': 25, 'brightness': 80, 'color': 'daylight'}],
-    'sound': [{'minute': 15, 'sound': 'yellowstone dawn', 'volume': 5}, {'minute': 20, 'sound': 'yellowstone dawn', 'volume': 35},
-              {'minute': 25, 'sound': 'yellowstone dawn', 'volume': 100}],
-    'if_not_stopped': {'after_minutes': 3, 'sound': 'alert', 'volume': 100},
+    'minutes': 20,
+    'light': [{'minute': 0, 'brightness': 1, 'color': 'deep red'}, {'minute': 6, 'brightness': 4, 'color': 'orange'},
+              {'minute': 12, 'brightness': 14, 'color': 'amber'}, {'minute': 16, 'brightness': 33, 'color': 'warm'},
+              {'minute': 20, 'brightness': 80, 'color': 'daylight'}],
+    'sound': [{'minute': 10, 'sound': 'yellowstone dawn', 'volume': 3}, {'minute': 20, 'sound': 'yellowstone dawn', 'volume': 60}],
+    'if_not_stopped': {'after_minutes': 5, 'sound': 'soft', 'volume': 60},
 }
 
-GUIDE = '''A routine is what one alarm is like. It's a timeline that ENDS at the alarm time: with "minutes": 25 and an alarm at 6:30, minute 0 is 6:05 and minute 25 is 6:30. Days name a routine (alarm.week, alarm.date), so changing it changes every day that uses it.
+GUIDE = '''A routine is what one alarm is like. It's a timeline that ENDS at the alarm time: with "minutes": 20 and an alarm at 6:30, minute 0 is 6:10 and minute 20 is 6:30. Days name a routine (alarm.week, alarm.date), so changing it changes every day that uses it.
 
 {
-  "minutes": 25,
+  "minutes": 20,
   "light": [{"minute": 0, "brightness": 1, "color": "deep red"},
-            {"minute": 25, "brightness": 80, "color": "daylight"}],
-  "sound": [{"minute": 15, "sound": "yellowstone dawn", "volume": 5},
-            {"minute": 25, "sound": "yellowstone dawn", "volume": 100}],
-  "if_not_stopped": {"after_minutes": 3, "sound": "alert", "volume": 100}
+            {"minute": 20, "brightness": 80, "color": "daylight"}],
+  "sound": [{"minute": 10, "sound": "yellowstone dawn", "volume": 3},
+            {"minute": 20, "sound": "yellowstone dawn", "volume": 60}],
+  "if_not_stopped": {"after_minutes": 5, "sound": "soft", "volume": 60}
 }
 
 minutes: 0-120. 0 is an alarm with no build-up: one point each, at minute 0.

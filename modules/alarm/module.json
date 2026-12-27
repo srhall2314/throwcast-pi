@@ -1,7 +1,7 @@
 {
   "contract": 1,
   "name": "alarm",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "title": "Alarm clock (schedule, sound, Hue sunrise)",
   "about": "An alarm clock on the Pi: a schedule for each day, wake-up routines with sound on a USB speaker and a sunrise on Philips Hue lights.",
   "instructions": "It runs by itself on the Pi: you set it up, and no AI is needed for an alarm to go off. alarm.status first: it says what's set up and what's missing.\n\nSetting up: ask what time for each day (alarm.week) and whether to skip major holidays (alarm.holidays). Speaker: any USB speaker, found by itself; alarm.test_sound, then ask if it was loud enough (alarm.settings volume). Light, if they have a Hue bridge: alarm.pair, tell them to press its round button, alarm.status until it's paired, alarm.lights, let THEM pick, then alarm.use_lights. Never pick a light yourself. Finish with alarm.report, which checks it all and puts the result in the owner's Inbox.\n\nSchedule: seven separate days that repeat (alarm.week); a change for one date wins and then expires (alarm.date: \"not this Wednesday\"); holidays come between. After any change, read alarm.days back to them.\n\nWhat an alarm is like is a routine, saved on the Pi by name. Read alarm.guide before you write one. The clock refuses a broken routine and keeps the old one.\n\nalarm.preview and alarm.test_sound make light and noise where the clock is: ask first, someone may be asleep. alarm.stop and alarm.snooze act on the alarm that's on now; only when a person asks.",

@@ -30,7 +30,7 @@ jobs:
         run: sudo pi/image/build-image-linux.sh --out "$RUNNER_TEMP/image"
       - name: Compress, and make the file for Raspberry Pi Imager
         run: |
-          sudo chown -R "$USER" "$RUNNER_TEMP/image"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/image"
           pi/image/package-image.sh "$RUNNER_TEMP/image/kyle-pi-$V.img" "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
           ls -l "$RUNNER_TEMP/image"; cat "$RUNNER_TEMP/image/kyle-pi.rpi-imager-manifest"
       - name: Logs and the first screen

@@ -189,8 +189,8 @@ class Routine(unittest.TestCase):
             with self.assertRaises(R.Bad, msg=repr(over)):
                 R.check({**ok, **over}, SOUNDS)
         bad(sound=[])
-        bad(sound=[{'minute': 25, 'sound': 'chime', 'volume': 10}])
-        bad(sound=[{'minute': 25, 'sound': 'rooster', 'volume': 100}])
+        bad(sound=[{'minute': 20, 'sound': 'chime', 'volume': 10}])
+        bad(sound=[{'minute': 20, 'sound': 'rooster', 'volume': 100}])
         bad(minutes=500)
         bad(minutes=10)  # its points now lie outside
         bad(light=[{'minute': 5, 'brightness': 1, 'color': 'red'}, {'minute': 5, 'brightness': 2, 'color': 'red'}])
@@ -199,14 +199,19 @@ class Routine(unittest.TestCase):
         bad(extra=1)
         bad(if_not_stopped={'after_minutes': 60})
 
-    def test_the_default_starts_dark_and_the_birds_come_at_15(self):
+    def test_the_default_rises_for_20_minutes_and_the_birds_come_at_10(self):
+        self.assertEqual(R.DEFAULT['minutes'], 20)
         self.assertEqual(R.light_at(R.DEFAULT, 0)[0], 1)
-        self.assertLess(R.light_at(R.DEFAULT, 5)[0], 3)
-        self.assertEqual(R.light_at(R.DEFAULT, 25)[0], 80)
-        self.assertIsNone(R.sound_at(R.DEFAULT, 14.9))
-        self.assertEqual(R.sound_at(R.DEFAULT, 15), ('yellowstone dawn', 5))
-        self.assertEqual(R.sound_at(R.DEFAULT, 25)[1], 100)
-        levels = [R.light_at(R.DEFAULT, m / 4)[0] for m in range(101)]
+        self.assertLess(R.light_at(R.DEFAULT, 4)[0], 3)
+        self.assertEqual(R.light_at(R.DEFAULT, 20)[0], 80)
+        self.assertIsNone(R.sound_at(R.DEFAULT, 9.9))
+        self.assertEqual(R.sound_at(R.DEFAULT, 10), ('yellowstone dawn', 3))
+        self.assertEqual(R.sound_at(R.DEFAULT, 20)[1], 60)
+        vols = [R.sound_at(R.DEFAULT, 10 + m / 4)[1] for m in range(41)]
+        self.assertEqual(vols, sorted(vols))
+        self.assertLess(max(b - a for a, b in zip(vols, vols[1:])), 2)  # a slow, even rise
+        self.assertEqual(R.DEFAULT['if_not_stopped']['sound'], 'soft')
+        levels = [R.light_at(R.DEFAULT, m / 4)[0] for m in range(81)]
         self.assertEqual(levels, sorted(levels))
         self.assertLess(max(b / a for a, b in zip(levels, levels[1:])), 1.2)  # no jump between two fades
 
@@ -243,9 +248,9 @@ class Night(Base):
             self.lamps.step()
 
     def test_a_normal_morning(self):
-        self.run_to('06:04', 60)
+        self.run_to('06:09', 60)
         self.assertEqual((self.bridge.sent, self.player.want, self.e.card()), ([], {}, None))
-        self.run_to('06:06')
+        self.run_to('06:11')
         self.assertEqual(self.e.face()['mode'], 'sunrise')
         self.assertLess(self.bridge.state[A]['brightness'], 1.6)
         self.assertEqual(self.player.want, {})
@@ -253,16 +258,18 @@ class Night(Base):
         self.assertLess(self.player.want['main'][1], 10)
         self.run_to('06:30')
         self.assertEqual(self.e.face()['mode'], 'ringing')
-        self.assertEqual(self.player.want['main'], ('yellowstone dawn', 70))
+        self.assertEqual(self.player.want['main'], ('yellowstone dawn', 42))
         self.assertNotIn('late', self.player.want)
         self.assertAlmostEqual(self.bridge.state[A]['brightness'], 80, delta=1)
         self.run_to('06:34')
-        self.assertEqual(self.player.want['late'][0], 'alert')
+        self.assertNotIn('late', self.player.want)
+        self.run_to('06:36')
+        self.assertEqual(self.player.want['late'][0], 'soft')
         self.assertTrue(self.e.stop())
         self.assertEqual((self.player.want, self.e.face()['mode']), ({}, 'idle'))
-        self.run_to('07:03')
-        self.assertTrue(self.bridge.state[A]['on'])
         self.run_to('07:05')
+        self.assertTrue(self.bridge.state[A]['on'])
+        self.run_to('07:07')
         self.assertFalse(self.bridge.state[A]['on'])
         self.assertEqual(self.bridge.sent[-1][3], 300000)
         self.assertEqual({i for i, *_ in self.bridge.sent}, {A})
@@ -421,7 +428,7 @@ class Night(Base):
             self.lamps.step()
         self.assertEqual(self.e.face()['mode'], 'preview')
         self.assertGreater(self.bridge.state[A]['brightness'], 70)
-        self.assertGreater(self.player.want['main'][1], 60)
+        self.assertGreater(self.player.want['main'][1], 40)
         self.clock.t += 10
         self.e.tick()
         self.assertEqual((self.e.face()['mode'], self.player.want, self.bridge.state[A]['on']), ('idle', {}, False))
@@ -436,7 +443,7 @@ class Night(Base):
         self.assertTrue(self.lamps.job)
 
     def test_the_card(self):
-        self.run_to('06:06')
+        self.run_to('06:11')
         self.assertLess(self.e.card()['brightness'], 10)
         self.run_to('06:30')
         self.assertEqual((self.e.card()['brightness'], self.e.card()['note']), (100, 'Tap to snooze'))
