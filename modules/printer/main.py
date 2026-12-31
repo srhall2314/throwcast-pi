@@ -76,7 +76,7 @@ def add_settings(m, p):
 
     @m.tool('settings', 'The printer\'s own settings; give the ones that change. idle_heat_minutes: how long the heaters stay '
             'on with nothing printing (a preheat nobody followed up) before they turn off by themselves.',
-            {'idle_heat_minutes': {'type': 'number', 'description': '5, 10 or 20.', 'enum': list(IDLE_CHOICES)}}, 10)
+            {'idle_heat_minutes': {'type': 'number', 'description': '5, 10 or 20.'}}, 10)
     def settings(a):
         v = a.get('idle_heat_minutes')
         if v is not None:

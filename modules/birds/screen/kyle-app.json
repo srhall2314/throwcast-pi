@@ -2,7 +2,7 @@
   "kyle_app": 1,
   "id": "birds",
   "name": "Birds",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "The bird singing now, as Audubon painted it, on paper tinted by the weather. The birds module's status view.",
   "design": {
     "width": 1024,

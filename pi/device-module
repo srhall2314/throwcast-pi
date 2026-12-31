@@ -7,6 +7,7 @@ device-module: the device modules on this Pi (/opt/device-modules). Standard lib
   device-module reload          rescan now (after adding or changing a module); restarts the changed ones
   device-module logs <name>     its journal
   device-module run <name>      what its systemd unit runs (as dm-<name>): its "run" command in its folder
+  device-module verify <name>   what its unit runs first (root): is its folder as it was signed? /run/device-signed/<name>.json
   device-module update          our signed modules: install what this Pi's hardware needs, update what's installed
   device-module add <name>      install one of our signed modules from Kyle's library (the owner's AI: modules.add)
   device-module busy            the modules that are busy now (a print), if any: kyle-os-update waits for them
@@ -15,12 +16,12 @@ device-module: the device modules on this Pi (/opt/device-modules). Standard lib
 reload and update need root (sudo). kyle-update runs update after its own check, and the screen helper starts
 kyle-update when new hardware is plugged in.
 
-Our modules ("official"): Kyle serves a catalog (modules.json) signed with the module key (module_signers), listing
+Our modules ("official"): the public repo's latest release has a catalog (modules.json) signed with the module key (module_signers), listing
 each module's version, tarball, SHA-256 and detect rule. update installs one when its hardware is plugged in and no
 local folder has its name, and updates an installed one when the catalog has a newer version, never while it's busy
 (a print). A module with no hardware to detect ("detect": "always") is installed only when asked for (add). One that
 was removed isn't installed again by update, until it's added. A local module (one you put in /opt/device-modules
-yourself) is never touched.
+yourself, or one of ours you changed by hand) is never touched.
 """
 import json, os, re, shutil, subprocess, sys, tempfile, urllib.request
 
@@ -30,7 +31,9 @@ import device_module as dm
 
 RELOAD = '/run/device-modules/reload'
 SHARE = '/usr/local/share/kyle-pi'
-OFFICIAL = os.environ.get('DEVICE_MODULES_OFFICIAL', '/var/lib/kyle-pi/modules-official.json')
+# The latest release of the public repo. kyle-update has the same line.
+RELEASES = 'https://github.com/srhall2314/throwcast-pi/releases/latest/download'
+OFFICIAL = dm.OFFICIAL
 REMOVED = os.environ.get('DEVICE_MODULES_REMOVED', '/var/lib/kyle-pi/modules-removed.json')
 SIGNERS = os.environ.get('DEVICE_MODULE_SIGNERS', os.path.join(SHARE, 'module_signers'))
 TARBALL = re.compile(r'^[a-z][a-z0-9_]{0,28}-[0-9][0-9A-Za-z.+-]{0,40}\.tar\.gz$')
@@ -42,8 +45,8 @@ def log(*a):
 
 
 def catalog_url():
-    if os.environ.get('DEVICE_MODULES_URL'):
-        return os.environ['DEVICE_MODULES_URL'].rstrip('/')
+    if os.environ.get('DEVICE_MODULES_URL') or os.environ.get('KYLE_UPDATE_URL'):
+        return (os.environ.get('DEVICE_MODULES_URL') or os.environ['KYLE_UPDATE_URL']).rstrip('/')
     conf = {}
     try:
         for line in open('/etc/kyle-screen.conf'):
@@ -51,10 +54,7 @@ def catalog_url():
             conf[k] = v.strip('"\'')
     except OSError:
         pass
-    if conf.get('DEVICE_MODULES_URL'):
-        return conf['DEVICE_MODULES_URL'].rstrip('/')
-    screen = conf.get('KYLE_SCREEN_URL', '')
-    return screen.split('/screen')[0] + '/screen/modules' if '/screen' in screen else None
+    return (conf.get('DEVICE_MODULES_URL') or conf.get('KYLE_UPDATE_URL') or RELEASES).rstrip('/')
 
 
 def fetch(url, path, limit):
@@ -99,12 +99,49 @@ def busy(name):
 
 
 def read_official():
+    return dm.read_official(OFFICIAL)
+
+
+def write_official(official):
+    dm.private_write(OFFICIAL, json.dumps(official))
+    os.chmod(OFFICIAL, 0o644)
+
+
+def changed_by_hand(name, official):
+    """One we installed whose folder isn't as we left it: its owner's now. One from before 0.25 has no checksum to say."""
+    r = official.get(name) or {}
+    return bool(r.get('sum')) and dm.folder_sum(os.path.join(dm.MODULES_DIR, name)) != r['sum']
+
+
+def due(entry, official):
+    """Whether the catalog's version goes in over the signed one here: it's newer, or the one here has no checksum yet
+    and isn't newer than it (a copy put in by hand over ours, before 0.25)."""
+    r = official[entry['name']]
+    if r.get('sum'):
+        return newer(entry['version'], r['version'])
     try:
-        with open(OFFICIAL) as f:
-            o = json.load(f)
-        return o if isinstance(o, dict) else {}
-    except (OSError, ValueError):
-        return {}
+        return not newer(dm.read_manifest(os.path.join(dm.MODULES_DIR, entry['name']))['version'], entry['version'])
+    except dm.ManifestError:
+        return True
+
+
+def verify_module(name):
+    """Run as root before each start and after an install: who signed this module, as its folder is now, for the registry and the helper."""
+    path = os.path.join(dm.SIGNED_DIR, name + '.json')
+    os.makedirs(dm.SIGNED_DIR, exist_ok=True)
+    os.chmod(dm.SIGNED_DIR, 0o755)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    try:
+        r = dm.check_signed(name)
+    except Exception as e:
+        log(name, 'couldn\'t be checked, so it counts as unsigned:', type(e).__name__)
+        r = {'by': 'none'}
+    dm.private_write(path, json.dumps(r))
+    os.chmod(path, 0o644)
+    log(name, {'kyle': 'is ours, as signed', 'reviewed': 'is as signed, made by ' + str(r.get('maker'))}.get(r['by'], 'isn\'t signed'))
 
 
 def read_removed():
@@ -154,10 +191,15 @@ def install(entry, base, tmp, official):
         os.rename(final, old)
     os.rename(new, final)
     shutil.rmtree(old, ignore_errors=True)
-    official[name] = entry['version']
-    dm.private_write(OFFICIAL, json.dumps(official))
-    os.chmod(OFFICIAL, 0o644)
-    subprocess.run(['systemctl', 'try-restart', f'device-module@{name}'])
+    # Catalogs from before 0.25 say nothing of who made a module: they held only ours.
+    by = entry.get('by', 'kyle')
+    official[name] = {'version': entry['version'], 'sum': dm.folder_sum(final), 'by': by if by in dm.SIGNERS_OF else 'none',
+                      'maker': m['author']}
+    write_official(official)
+    verify_module(name)   # now, not at its next start: one whose hardware is off isn't started
+    # Stopped, not restarted: the helper starts it again within seconds, and that writes what this version may touch
+    # (needs) and fetches its packages and files. A restart would keep the old version's permissions.
+    subprocess.run(['systemctl', 'stop', f'device-module@{name}'])
     log('installed', name, entry['version'])
 
 
@@ -167,10 +209,10 @@ def well_formed(e):
 
 
 def catalog(tmp):
-    """(base, entries) from Kyle's signed catalog, or raises ValueError saying why there's none."""
+    """(base, entries) from our signed catalog, or raises ValueError saying why there's none."""
     base = catalog_url()
-    if not base or not os.path.exists(SIGNERS):
-        raise ValueError('no catalog address or no module key here')
+    if not os.path.exists(SIGNERS):
+        raise ValueError('no module key here')
     cat, sig = os.path.join(tmp, 'modules.json'), os.path.join(tmp, 'modules.json.sig')
     try:
         fetch(f'{base}/modules.json', cat, 1 << 20)
@@ -205,8 +247,11 @@ def add(name):
         removed = read_removed()
         if name in removed:
             write_removed(removed - {name})
-        if name in official and os.path.exists(here) and not newer(e['version'], official[name]):
-            log(name, official[name], 'is here already')
+        if name in official and os.path.exists(here) and changed_by_hand(name, official):
+            log(name, 'was changed by hand here; it isn\'t replaced')
+            return 1
+        if name in official and os.path.exists(here) and not due(e, official):
+            log(name, official[name]['version'], 'is here already')
             return 0
         if name in official and busy(name):
             log(name, 'is busy; try again when it\'s done')
@@ -231,6 +276,9 @@ def remove(name):
     if name not in official:
         log(name, 'is a module of the owner\'s own; remove it by hand')
         return 1
+    if changed_by_hand(name, official):
+        log(name, 'was changed by hand; remove it by hand')
+        return 1
     if busy(name):
         log(name, 'is busy; try again when it\'s done')
         return 1
@@ -240,8 +288,7 @@ def remove(name):
     for made in ('files', 'cache'):  # what it fetched, and what it unpacked from that (a module's cache/ is its own)
         shutil.rmtree(os.path.join(state, made), ignore_errors=True)
     official.pop(name, None)
-    dm.private_write(OFFICIAL, json.dumps(official))
-    os.chmod(OFFICIAL, 0o644)
+    write_official(official)
     write_removed(read_removed() | {name})
     log('removed', name)
     return 0
@@ -268,7 +315,7 @@ def update():
                 if os.path.exists(here) and name not in official:
                     continue  # a local module by that name: never ours to touch
                 if name in official and os.path.exists(here):
-                    if not newer(e['version'], official[name]):
+                    if changed_by_hand(name, official) or not due(e, official):
                         continue
                     if busy(name):
                         log(name, 'is busy; its update waits')
@@ -329,6 +376,9 @@ def main(argv):
                 print('restarted', name)
         print('The screen helper rescans within 5 s.')
         return 0
+    if cmd == 'verify' and len(argv) == 2 and dm.NAME.match(argv[1]):
+        verify_module(argv[1])
+        return 0
     if cmd == 'busy':
         names = [n for n in folders() if busy(n)]
         if names:
@@ -345,7 +395,8 @@ def main(argv):
             try:
                 m = dm.read_manifest(os.path.join(dm.MODULES_DIR, name))
                 active = subprocess.run(['systemctl', 'is-active', f'device-module@{name}'], capture_output=True, text=True).stdout.strip()
-                print(f'{name:16} {m["version"]:10} {"official" if name in read_official() else "local":8} {active}')
+                who = {'kyle': 'ours', 'reviewed': 'signed'}.get(dm.check_signed(name)['by'], 'local')
+                print(f'{name:16} {m["version"]:10} {who:8} {active}')
             except dm.ManifestError as e:
                 print(f'{name:16} not loaded: {e}')
         return 0

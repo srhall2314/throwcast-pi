@@ -1,0 +1,19 @@
+<!doctype html>
+<!--
+  What the Pi shows until Kyle's screen can load (0.28.1), in place of Chromium's own offline page. A file on the Pi, so
+  it needs no network. kyle-kiosk starts here when there's no network yet, and kyle-pi-helper opens the screen once Kyle
+  answers, or the Wi-Fi page. The address after # is the screen's: if the helper isn't there, the page opens it itself.
+-->
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Starting</title>
+<style>
+html, body { margin: 0; height: 100%; background: #0f1115; color: #f2f2f2; font: 400 3.4vh/1.3 system-ui, sans-serif; cursor: default; }
+body { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+h1 { font-size: 9vh; margin: 0 0 1.5vh; }
+p { margin: 0; opacity: 0.75; }
+</style></head><body>
+<h1>Kyle</h1><p id="say">Starting…</p>
+<script>
+setTimeout(function () { document.getElementById('say').textContent = 'Connecting…'; }, 6000);
+setTimeout(function () { var to = location.hash.slice(1); if (/^https?:\/\//.test(to)) location.replace(to); }, 90000);
+</script></body></html>

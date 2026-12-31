@@ -70,6 +70,8 @@ scp -r modules/coffee pi@<pi>:/tmp/ && ssh pi@<pi> 'sudo mv /tmp/coffee /opt/dev
 
 The Pi runs your module as its own user, with only the groups (`dialout`, `gpio`, `i2c`...) and network that `module.json` asks for. No module reaches the Pi's own `127.0.0.1` (the screen's browser is there), whatever its network. It installs the Debian `packages` the module lists, and fetches the large `files` it names (models, data), each checked by SHA-256, before the first start. On your computer, `device-module-dev files <folder>` does the same.
 
+To keep a small value that other modules may use, or to use one of theirs, see [Shared items](modules/README.md#shared-items-025). `device-module-dev shell` has a stand-in for the Pi's registry: type `shared`.
+
 ## Rules for things that heat, move or cut
 
 Your module is the last word on safety, not the AI:

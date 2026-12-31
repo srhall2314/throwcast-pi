@@ -1,0 +1,46 @@
+# Builds the bird remote's card image on GitHub's Arm computer, starts it once with no network, and puts it on a draft
+# release. A tag bird-remote-<version> starts it, or Run workflow. Nothing is public until someone publishes the draft.
+name: Bird remote image
+on:
+  push:
+    tags: ['bird-remote-*']
+  workflow_dispatch:
+permissions:
+  contents: write   # the draft release
+concurrency:
+  group: bird-remote-image
+jobs:
+  image:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -yq systemd-container parted xz-utils
+          V=$(sed -n "s/^VERSION = '\(.*\)'$/\1/p" remote/bird-remote.py); echo "V=$V" >> "$GITHUB_ENV"; echo "TAG=bird-remote-$V" >> "$GITHUB_ENV"
+      - name: Build and start-test
+        run: sudo remote/image/build.sh --out "$RUNNER_TEMP/image"
+      - name: Compress, and make the file for Raspberry Pi Imager
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/image"
+          remote/image/package.sh "$RUNNER_TEMP/image/bird-remote-$V.img" "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs
+          path: |
+            ${{ runner.temp }}/image/*.log
+            ${{ runner.temp }}/image/*.txt
+          retention-days: 14
+      - name: Draft release
+        run: |
+          cd "$RUNNER_TEMP/image"
+          # A published release is never replaced; a draft is.
+          if [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>/dev/null)" = false ]; then
+            echo "$TAG is already published: bump VERSION in remote/bird-remote.py" >&2; exit 1
+          fi
+          gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Bird remote card image $V" \
+            --notes-file "bird-remote-$V.img.txt" *.img.xz *.img.xz.sha256 bird-remote.rpi-imager-manifest

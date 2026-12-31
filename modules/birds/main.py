@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-The birds device module: a USB mic, the BirdNET 3.0 models (Cornell Lab of Ornithology and Chemnitz University of
+The birds device module: the Pi's shared mic (its own, or a remote one; mic.py), the BirdNET 3.0 models (Cornell Lab of Ornithology and Chemnitz University of
 Technology, Apache 2.0, not ours and no endorsement) and the screen's status view. It hears a bird, names it and shows
-it over the board, with no AI and no network in between.
+it over the board, with no AI and no internet in between.
 
 The models aren't in this folder: module.json's files name them, and the Pi fetches them before the module starts.
 Settings, the owner's: /var/lib/device-modules/birds/config.json (birds.py, DEFAULTS). birds.place writes the place there.
@@ -14,7 +14,52 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, '/usr/local/share/kyle-pi')
 import device_module as dm, birds as B
 
+MIC = 'tc.sense/mic'
+FULL_HZ = 44100   # a mic that records at less can't hear most birdsong
 HOP_S = 1.5   # a new window every 1.5 s, half over the last, so a call cut by one window's edge is whole in the next
+
+
+class Place:
+    """Where the mic is. config.json has it; tc.birds/place is the same for this Pi's other modules, and the owner's AI
+    may change it there too. Birds never waits for the registry."""
+
+    def __init__(self, m, birds, engine, config):
+        self.shared = getattr(m, 'shared', None)   # a Pi before 0.25 has no registry
+        self.birds, self.engine, self.config, self.told = birds, engine, config, False
+
+    def use(self, lat, lon):
+        self.birds.c.update(lat=lat, lon=lon)
+        self.engine.place(lat, lon)
+
+    def set(self, lat, lon):
+        """From birds.place. ValueError or OSError: nothing was saved."""
+        lat, lon = B.save_place(self.config, lat, lon)
+        self.use(lat, lon)
+        self.tell()
+        return lat, lon
+
+    def tell(self):
+        if not self.shared:
+            return
+        try:
+            self.shared.define('place', level='all', about='Where the bird mic is, to 0.1 of a degree: {lat, lon}.', check=B.shared_place)
+            if self.birds.c['lat'] is None:
+                self.shared.delete('place')
+            else:
+                self.shared.set('place', {'lat': round(self.birds.c['lat'], 1), 'lon': round(self.birds.c['lon'], 1)})
+            self.shared.on_change('place', self.changed)
+            self.told = True
+        except (dm.IPCError, OSError) as e:
+            self.told = False
+            dm.log('birds: the place isn\'t shared:', type(e).__name__, str(e)[:120])
+
+    def changed(self, v):
+        """The owner's AI changed the shared one, or deleted it (None)."""
+        if v is None:
+            B.forget_place(self.config)
+            self.use(None, None)
+        else:
+            self.use(*B.save_place(self.config, *B.shared_place(v)))
 
 
 class Listener:
@@ -52,12 +97,14 @@ class Listener:
             time.sleep(0.1)
 
 
-def tools(m, birds, mic, listener, wrong=(), config=None):
+def tools(m, birds, mic, listener, where, wrong=(), config=None):
     @m.tool('status', 'Whether it is listening, its mic, the last bird heard and how many today.', ttl=15)
     def status(a):
+        if not where.told:
+            where.tell()   # the registry wasn't answering before
         state = listener.state if listener.state != 'listening' or not mic.error else mic.error
         last = birds.last()
-        out = {'state': state, 'mic': mic.card, 'species_today': len(birds.species()),
+        out = {'state': state, 'mic': {'pi': 'this Pi\'s', 'remote': 'the remote mic'}.get(mic.source), 'species_today': len(birds.species()),
                'last': last and {'name': last['name'], 'scientific': last['sci'], 'at': stamp(last['last']), 'best_score': last['best']},
                'species_considered': listener.engine.considered(), 'location_set': birds.c['lat'] is not None,
                'interrupts_again_after_min': birds.c['quiet_min']}
@@ -66,8 +113,14 @@ def tools(m, birds, mic, listener, wrong=(), config=None):
             notes.append('The bird models aren\'t on this Pi. The Pi fetches them when it starts the module.')
         if birds.c['lat'] is None:
             notes.append('No location is set, so it considers birds of the whole world and is wrong more often. birds.place sets it.')
+        if state == 'no mic':
+            notes.append('This Pi has no mic now. Plug one in, or ask the owner if they have a remote mic (a small Pi with a USB mic): sense.mic, in this device\'s sense module, finds and pairs one.')
+        if mic.hz and mic.hz < FULL_HZ:
+            notes.append('This mic records only low sounds, so it misses most birdsong. A USB mic that records at 44.1 kHz or more is needed.')
         if mic.clipped_at and time.time() - mic.clipped_at < 600:
             notes.append('The mic was too loud and distorted in the last 10 minutes: its gain may be too high.')
+        if mic.stuck:
+            notes.append('The mic sends the same value over and over, which isn\'t sound: its cable or the mic is probably broken.')
         if notes:
             out['notes'] = notes
         return out
@@ -81,7 +134,7 @@ def tools(m, birds, mic, listener, wrong=(), config=None):
         got = birds.heard_on(day)
         return {'day': day, 'species': len(got), 'birds': got[:60]}
 
-    @m.tool('place', 'Set where the mic is, so only birds likely there this week are considered. Kept to 0.1 of a degree; no address.',
+    @m.tool('place', 'Set where the mic is, so only birds likely there this week are considered. Kept to 0.1 of a degree; no address. This Pi\'s other modules can read it.',
             args={'lat': {'type': 'number', 'description': 'Latitude, rounded to 0.1.', 'required': True, 'min': -90, 'max': 90},
                   'lon': {'type': 'number', 'description': 'Longitude, rounded to 0.1 (west is negative).', 'required': True, 'min': -180, 'max': 180}})
     def place(a):
@@ -90,13 +143,10 @@ def tools(m, birds, mic, listener, wrong=(), config=None):
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not low <= v <= high:
                 raise dm.ToolError('bad_args', f'{k} is a number, {low} to {high}.')
         try:
-            lat, lon = B.save_place(config, a['lat'], a['lon'])
-        except ValueError:
-            raise dm.ToolError('failed', 'config.json on the Pi can\'t be read, so the place wasn\'t saved. The owner fixes or deletes it.')
-        birds.c.update(lat=lat, lon=lon)
-        listener.engine.place(lat, lon)
+            lat, lon = where.set(a['lat'], a['lon'])
+        except (OSError, ValueError):
+            raise dm.ToolError('failed', 'config.json on the Pi can\'t be read or written, so the place wasn\'t saved. The owner fixes or deletes it.')
         return {'lat': lat, 'lon': lon, 'note': 'Saved. birds.status shows how many species it considers there, in a few seconds.'}
-
 
     def values():
         return {'show_s': birds.c['show_s'], 'quiet_min': birds.c['quiet_min'], 'how_sure': B.how_sure(birds.c)}
@@ -136,6 +186,19 @@ STREAM = {'name': 'birds', 'kind': 'telemetry', 'about': 'The birds heard: the o
           'rate_hz': 0.2, 'chart': ['species_today', 'visits_today']}
 
 
+def watch_mic(m, mic, wait=time.sleep):
+    """Hear when the Pi gets a mic, or loses it. The registry may still be starting."""
+    while not mic.stopping:
+        try:
+            m.shared.on_change(MIC, mic.changed)
+            old = os.path.join(m.state_dir, 'outdoor.json')
+            if m.shared.get(MIC) and os.path.exists(old):   # the remote's pairing: the Pi's mic service has it now
+                os.unlink(old)
+            return
+        except (dm.IPCError, OSError):
+            wait(10)
+
+
 def main(m=None, mic=None, engine=None):
     m = m or dm.Module(folder=HERE)
     config = os.path.join(m.state_dir, 'config.json')
@@ -147,7 +210,8 @@ def main(m=None, mic=None, engine=None):
         m.keeps_rows(*B.ROWS)
     if mic is None:
         from mic import Mic
-        mic = Mic(c['mic'], c['gain'], log=dm.log)
+        shared = getattr(m, 'shared', None)
+        mic = Mic(lambda: shared.get(MIC) if shared else None, log=dm.log)
     if engine is None:
         from engine import Engine
         import runtime
@@ -156,7 +220,9 @@ def main(m=None, mic=None, engine=None):
         folders = [getattr(m, 'files_dir', None) or os.path.join(m.state_dir, 'files'), os.path.join(m.state_dir, 'models')]
         engine = Engine(folders, c['lat'], c['lon'])
     listener = Listener(birds, mic, engine)
-    tools(m, birds, mic, listener, wrong, config)
+    where = Place(m, birds, engine, config)
+    where.tell()
+    tools(m, birds, mic, listener, where, wrong, config)
     m.stream(STREAM)
     m.reading = lambda: {'stream': 'birds', 'data': birds.reading()}
     m.status = birds.status_card
@@ -172,5 +238,6 @@ def main(m=None, mic=None, engine=None):
 if __name__ == '__main__':
     m, birds, mic, listener = main()
     mic.start()
+    threading.Thread(target=watch_mic, args=(m, mic), daemon=True).start()
     threading.Thread(target=listener.run, daemon=True).start()
     m.serve()

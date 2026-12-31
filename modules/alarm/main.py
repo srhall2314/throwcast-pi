@@ -4,8 +4,9 @@ The alarm device module: an alarm clock that lives on the Pi. Its schedule, its 
 the owner's Hue lights, with no AI and no internet needed for an alarm to go off. An AI sets it up and tunes it with
 the tools here; the alarm clock app shows it on the screen and changes a day by touch.
 
-Everything it knows is in /var/lib/device-modules/alarm: schedule.json, routines.json, settings.json, state.json,
-bridge.json (the Hue key: never in an answer, a log or Kyle) and sounds/.
+Everything it knows is in /var/lib/device-modules/alarm: schedule.json, routines.json, settings.json, state.json and
+sounds/. Only the Hue pairing isn't: it's in the Pi's registry, shared with our other modules (hue.Pairing), and its key
+is never in an answer, a log or Kyle.
 """
 import datetime, json, os, re, sys, tempfile, threading, time
 
@@ -107,13 +108,15 @@ class Clock:
         self.sounds = Sounds(at('sounds'), m.file)
         self.routines = self.readable(R.Routines, at('routines.json'))
         self.schedule = self.readable(lambda p, w: SC.Schedule(p, w, R.DEFAULT_NAME), at('schedule.json'))
-        self.bridge = bridge or H.Bridge(at('bridge.json'), dm.private_write)
+        self.bridge = bridge or H.Bridge(H.Pairing(m.shared, at('bridge.json')), 'alarm')
         self.lamps = L.Lamps(self.bridge, log=dm.log, now=now)
         self.player = player or S.Player(self.sounds.load, find=find, log=dm.log)
         self.player.level = self.settings['speaker_level']
         self.engine = E.Engine(self.schedule, self.routines, self.lamps, self.player, at('state.json'), dm.private_write, self.settings,
                                notice=m.notice, find=find, now=now, ready=ready, log=dm.log)
         self.failed = None  # why the last test sound wasn't heard
+        self.told = False   # the other modules know which lights are the alarm's
+        self.tell_lights()
         self.tools()
 
     def readable(self, make, path):
@@ -128,6 +131,18 @@ class Clock:
             self.m.notice(f'lost.{what}.{int(self.now())}', 'problem', f'The alarm clock lost its {what}',
                           f'The {what} saved on the clock couldn\'t be read. Ask your AI to set {"them" if what == "routines" else "it"} again.', 'now')
             return make(path, dm.private_write)
+
+    def tell_lights(self):
+        """tc.alarm/lights: which lights the sunrise uses, for the Hue module to mark. The alarm itself never reads it."""
+        def check(v):
+            raise ValueError('alarm.use_lights chooses the lights.')
+        try:
+            self.m.shared.define('lights', level='signed', about='The lights the alarm clock uses for its sunrise. alarm.use_lights changes them.', check=check)
+            self.m.shared.set('lights', {'ids': self.settings['lights']})
+            self.told = True
+        except (dm.IPCError, OSError) as e:
+            self.told = False
+            dm.log('alarm: the chosen lights aren\'t shared:', type(e).__name__, str(e)[:120])
 
     def today(self):
         return datetime.datetime.fromtimestamp(self.now()).date()
@@ -165,8 +180,10 @@ class Clock:
             problems.append(self.sound_problem())
         elif not self.player.heard_at:
             problems.append('No sound has been tried on the speaker since the clock started: alarm.test_sound.')
+        if not self.told:
+            self.tell_lights()
         if not self.bridge.paired:
-            problems.append(self.bridge.pair_error if self.bridge.pair_error and not self.bridge.pairing() else 'No Hue bridge is paired (only needed for a light): alarm.pair.')
+            problems.append(str(self.bridge.trouble) if self.bridge.trouble else self.bridge.pair_error if self.bridge.pair_error and not self.bridge.pairing() else 'No Hue bridge is paired (only needed for a light): alarm.pair.')
         elif not self.settings['lights']:
             problems.append('No light is chosen: alarm.lights, let the owner pick, then alarm.use_lights.')
         elif self.lamps.error:
@@ -363,7 +380,7 @@ class Clock:
 
         # the light
 
-        @tool('pair', 'Pair with the owner\'s Hue bridge: call it, then have someone press the round button on the bridge within 5 minutes. alarm.status says when it\'s paired.',
+        @tool('pair', 'Pair with the owner\'s Hue bridge. If this Pi is paired with it already, by this module or the Hue one, that\'s used and nobody presses anything. If the answer is waiting, have someone press the round button on the bridge within 5 minutes; alarm.status says when it\'s paired.',
               {'address': {'type': 'string', 'description': 'The bridge\'s address on the home network, only if it isn\'t found by itself.', 'maxLength': 15}}, 30)
         def pair(a):
             if self.bridge.paired and not a.get('address'):
@@ -392,6 +409,7 @@ class Clock:
                     raise R.Bad(f'"{there[i]["name"]}" can\'t be dimmed, so it can\'t do a sunrise.')
             self.settings['lights'] = ids[:8]
             self.save_settings()
+            self.tell_lights()
             plain = [there[i]['name'] for i in ids if not there[i]['color']]
             return {'chosen': [{'name': there[i]['name'], 'room': there[i]['room']} for i in ids[:8]],
                     **({'note': f'{", ".join(plain)} can\'t show color: the sunrise there is only brightness and white.'} if plain else {})}
@@ -486,7 +504,7 @@ class Clock:
         if lost:
             bad.append('The birdsong hasn\'t downloaded yet, so a chime plays instead.')
         if not self.bridge.paired:
-            bad.append('No Hue bridge is paired, so there is no sunrise light.')
+            bad.append(str(self.bridge.trouble or 'No Hue bridge is paired, so there is no sunrise light.'))
         elif not self.settings['lights']:
             bad.append('No light is chosen for the sunrise.')
         else:

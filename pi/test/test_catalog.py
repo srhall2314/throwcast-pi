@@ -30,7 +30,7 @@ class Catalog(unittest.TestCase):
         env = {'DEVICE_MODULES_DIR': self.mods, 'DEVICE_MODULES_OFFICIAL': os.path.join(self.state, 'official.json'),
                'DEVICE_MODULES_REMOVED': os.path.join(self.state, 'removed.json'), 'DEVICE_MODULE_SIGNERS': signers,
                'DEVICE_MODULES_URL': f'http://127.0.0.1:{httpd.server_port}', 'DEVICE_MODULES_STATE': self.state,
-               'DEVICE_USB_SYSFS': os.path.join(self.t, 'nousb')}
+               'DEVICE_SIGNED_DIR': os.path.join(self.t, 'signed'), 'DEVICE_USB_SYSFS': os.path.join(self.t, 'nousb')}
         self.old_env = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         for m in ('device_module', 'module_host'):
@@ -54,7 +54,7 @@ class Catalog(unittest.TestCase):
             sys.modules.pop(m, None)
         shutil.rmtree(self.t, ignore_errors=True)
 
-    def publish(self, *mods):
+    def publish(self, *mods, **more):
         entries = []
         for name, version, detect in mods:
             src = os.path.join(self.t, 'src', name)
@@ -64,13 +64,16 @@ class Catalog(unittest.TestCase):
             tb = f'{name}-{version}.tar.gz'
             with tarfile.open(os.path.join(self.serve, tb), 'w:gz') as t:
                 t.add(os.path.join(src, 'module.json'), arcname='./module.json')
-            entries.append({'name': name, 'version': version, 'tarball': tb, 'detect': detect,
+            entries.append({'name': name, 'version': version, 'tarball': tb, 'detect': detect, **more,
                             'sha256': self.cli.sha256(os.path.join(self.serve, tb))})
         cat = os.path.join(self.serve, 'modules.json')
         json.dump({'contract': 1, 'modules': entries}, open(cat, 'w'))
         if os.path.exists(cat + '.sig'):
             os.unlink(cat + '.sig')
         subprocess.run(['ssh-keygen', '-q', '-Y', 'sign', '-f', self.key, '-n', 'device-module', cat], check=True, capture_output=True)
+
+    def versions(self):
+        return {n: r['version'] for n, r in self.cli.read_official().items()}
 
     def quiet(self, f, *a):
         with redirect_stdout(io.StringIO()) as out:
@@ -88,10 +91,83 @@ class Catalog(unittest.TestCase):
         rc, out = self.quiet(self.cli.add, 'birds')
         self.assertEqual(rc, 0, out)
         self.assertTrue(self.here('birds'))
-        self.assertEqual(self.cli.read_official(), {'birds': '0.4.0'})
+        self.assertEqual(self.versions(), {'birds': '0.4.0'})
         self.publish(('birds', '0.4.1', 'always'))
+        self.systemctl.clear()
         self.quiet(self.cli.update)               # once it's here, it's updated like the rest
-        self.assertEqual(self.cli.read_official(), {'birds': '0.4.1'})
+        self.assertEqual(self.versions(), {'birds': '0.4.1'})
+        self.assertEqual(self.systemctl, [['systemctl', 'stop', 'device-module@birds']])   # the helper starts it, with this version's needs
+
+    def by(self, name):
+        self.quiet(self.cli.main, ['verify', name])
+        return self.cli.dm.signed_as(name)['by']
+
+    def test_signed_only_while_its_folder_is_as_it_was_signed(self):
+        self.publish(('birds', '0.4.0', 'always'), by='kyle')
+        self.assertIsNone(self.cli.dm.signed_as('birds'))
+        self.quiet(self.cli.add, 'birds')
+        self.assertEqual(self.by('birds'), 'kyle')
+        folder = os.path.join(self.mods, 'birds')
+        extra = os.path.join(folder, 'extra.py')
+        open(extra, 'w').write('x')                              # a file more
+        self.assertEqual(self.by('birds'), 'none')
+        os.unlink(extra)
+        self.assertEqual(self.by('birds'), 'kyle')
+        os.symlink('/etc/passwd', extra)                          # a link more
+        self.assertEqual(self.by('birds'), 'none')
+        os.unlink(extra)
+        os.chmod(os.path.join(folder, 'module.json'), 0o755)      # what runs, changed
+        self.assertEqual(self.by('birds'), 'none')
+        # Changed by hand, it's its owner's: no update, no add, no remove takes it.
+        self.publish(('birds', '0.5.0', 'always'), by='kyle')
+        self.quiet(self.cli.update)
+        self.assertEqual(self.quiet(self.cli.add, 'birds')[0], 1)
+        self.assertEqual(self.quiet(self.cli.remove, 'birds')[0], 1)
+        self.assertEqual(self.cli.dm.read_manifest(folder)['version'], '0.4.0')
+
+    def test_an_install_says_who_signed_it_without_a_start(self):
+        # A Pi from before 0.25: the helper found no checksum, and the module's hardware is off, so nothing starts it.
+        import module_host
+        folder = os.path.join(self.mods, 'birds')
+        self.publish(('birds', '0.4.0', 'always'), by='kyle')
+        self.quiet(self.cli.add, 'birds')
+        with open(self.cli.OFFICIAL, 'w') as f:
+            json.dump({'birds': '0.4.0'}, f)
+        shutil.rmtree(self.cli.dm.SIGNED_DIR, ignore_errors=True)
+        host = module_host.Host(lambda *a: {}, log=lambda *a: None, modules_dir=self.mods)
+        manifest = self.cli.dm.read_manifest(folder)
+        self.assertEqual(host.signed('birds', manifest)['by'], 'none')
+        self.quiet(self.cli.update)                               # the same version, now with a checksum
+        self.assertEqual(host.signed('birds', manifest)['by'], 'kyle')
+
+    def test_another_makers_module_is_signed_as_theirs(self):
+        self.publish(('fan', '1.0.0', 'always'), by='reviewed')
+        self.quiet(self.cli.add, 'fan')
+        self.assertEqual(self.by('fan'), 'reviewed')
+        self.publish(('odd', '1.0.0', 'always'), by='someone')
+        self.quiet(self.cli.add, 'odd')
+        self.assertEqual(self.by('odd'), 'none')
+
+    def test_a_folder_by_a_signed_name_isnt_signed(self):
+        os.makedirs(os.path.join(self.mods, 'birds'))
+        self.assertEqual(self.by('birds'), 'none')
+        # Not even with the record of the one that was there.
+        json.dump({'birds': {'version': '0.4.0', 'by': 'kyle', 'sum': 'f' * 64}}, open(self.cli.OFFICIAL, 'w'))
+        self.assertEqual(self.by('birds'), 'none')
+
+    def test_from_before_checksums_its_put_in_again_once(self):
+        self.publish(('birds', '0.4.0', 'always'), ('printer', '1.0.0', 'always'))
+        self.quiet(self.cli.add, 'birds')
+        self.quiet(self.cli.add, 'printer')
+        json.dump({'birds': '0.4.0', 'printer': '1.0.0'}, open(self.cli.OFFICIAL, 'w'))   # as 0.24 wrote it
+        p = os.path.join(self.mods, 'printer', 'module.json')
+        m = json.load(open(p))
+        json.dump({**m, 'version': '1.1.0'}, open(p, 'w'))        # a newer one, put in by hand
+        self.assertEqual(self.by('birds'), 'none')
+        self.quiet(self.cli.update)
+        self.assertEqual(self.by('birds'), 'kyle')
+        self.assertEqual(self.by('printer'), 'none')
+        self.assertEqual(json.load(open(p))['version'], '1.1.0')  # never put back to an older one
 
     def test_removed_stays_removed_until_added(self):
         self.publish(('birds', '0.4.0', 'always'))
@@ -137,6 +213,14 @@ class Catalog(unittest.TestCase):
         self.assertIn('signature', out)
         self.assertFalse(self.here('birds'))
 
+
+class Address(unittest.TestCase):
+    def test_client_and_modules_update_from_one_place(self):
+        import re
+        pi = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+        a = re.search(r'^RELEASES=(\S+)$', open(os.path.join(pi, 'kyle-update')).read(), re.M).group(1)
+        b = re.search(r"^RELEASES = '(\S+)'$", open(os.path.join(pi, 'device-module')).read(), re.M).group(1)
+        self.assertEqual(a, b)
 
 if __name__ == '__main__':
     unittest.main()

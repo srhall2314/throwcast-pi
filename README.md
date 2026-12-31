@@ -8,7 +8,8 @@ Tech preview. Expect changes.
 |---|---|
 | [`pi/`](pi) | The Raspberry Pi screen: what runs on the Pi, and how it updates |
 | [`pi/image/`](pi/image) | The card image: Raspberry Pi OS with all of this in it, and the scripts that build it |
-| [`modules/`](modules) | Device modules for the Pi: a 3D printer, a relay (the template), a bird listener, an alarm clock |
+| [`modules/`](modules) | Device modules for the Pi: a 3D printer, a relay (the template), a bird listener, an alarm clock, Hue lights, an Android TV, a paper printer |
+| [`remote/`](remote) | The remote mic (bird remote): a Pi Zero with a USB mic, outdoors, say, for a Pi's modules. With its own small card image |
 | [`android/`](android) | The Android screen, for tablets and photo frames |
 
 ## Start here
@@ -27,11 +28,24 @@ Tech preview. Expect changes.
 
 The screen shows a code. Give it to your AI: "Connect my Kyle screen, the code is K7M-Q4P." You need a Kyle account, connected to your AI: [trykyle.com/connect](https://trykyle.com/connect).
 
+## What runs on your Pi, and who can change it
+
+- **The code is here.** Install it from source as above, or build the card image yourself.
+- **It updates itself from us.** Ten minutes after it starts, then every 6 hours, the Pi looks at this repo's [latest release](https://github.com/srhall2314/throwcast-pi/releases/latest) for a newer version. It installs only releases signed with our key, and the public half of that key is in [`pi/allowed_signers`](pi/allowed_signers). A release holds the files in `pi/`, as they are here. [`pi/kyle-update`](pi/kyle-update) is all of it.
+- **To update only when you ask:** put `KYLE_UPDATES=off` in `/etc/kyle-screen.conf`. Then `sudo kyle-update` updates it.
+- **Raspberry Pi OS and the browser** update once a day from Debian and Raspberry Pi. `KYLE_OS_UPDATES=off` stops that.
+
+GitHub builds the card image from this code and signs a record of which commit it came from. To check a download:
+
+```bash
+gh attestation verify kyle-pi-<version>.img.xz -R srhall2314/throwcast-pi
+```
+
 ## Tests
 
 ```bash
 python3 -m unittest discover -s pi/test
-python3 -m unittest discover -s modules/relay/test     # and printer, birds, alarm
+python3 -m unittest discover -s modules/relay/test     # and the other modules
 android/test.sh
 ```
 

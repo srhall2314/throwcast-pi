@@ -35,18 +35,23 @@ It talks to the kiosk's Chromium over its local debugging port (CDP, 127.0.0.1:9
   - mic.*, camera.*, sense.* (0.9): in a live session, the screen's mic (speech to text on the Pi), camera
     (stills for live.look source "camera", people counts) and readings of the room and the Pi. Below, "feeds".
   - <module>.* (0.17): device modules (/opt/device-modules, module_host.py): each module's tools, by its name. Declared
-    to Kyle while its hardware is there, so an AI calls them with device_action; the answer goes back as the ack's
-    result. Their readings go as their streams in a live session, their notices to the owner's Inbox.
+    to Kyle, so an AI calls them with device_action; while its hardware is off it's declared as not running and a call
+    says it's offline (0.28). The answer goes back as the ack's
+    result, and a picture with it to /screen/capture (0.27). Their readings go as their streams in a live session, their notices to the owner's Inbox.
+  - shared.* (0.25): what the modules keep and share (device_registry.py), for the owner's AI. Secrets never come here.
   - app.* (0.8): screen apps, layer 2 (apps/SPEC.md): the source proxy with
     the owner's keys, the app store, tts and the report. Below, "screen apps".
   Anything else, it says it doesn't have. Only the screen page's own frame may call it:
   an app's sandboxed frame inside it is refused. And only the Kyle screen page itself (the screen's address, on
   its own origin) or, for wifi.* alone, the Pi's Wi-Fi file: any other page that ends up in the tab gets no
   bridge, and the tab is sent back to the screen (0.14.1).
+- Its own connection to Kyle (0.25, class Base), with a copy of the screen's cookie: commands reach the Pi with no page,
+  and the settings on the device's page on the Kyle website are read and changed over it.
 - CEC remote (0.8). The TV's remote, over HDMI-CEC, typed into the page as keys.
 - Boot retry. If the page is Chromium's error page (Wi-Fi not up yet at boot, or the
   server down), it opens the screen again every 15 s.
 """
+from concurrent.futures import ThreadPoolExecutor
 import base64, json, math, os, random, re, socket, struct, subprocess, sys, threading, time, urllib.request, wave
 
 sys.path[:0] = [os.path.dirname(os.path.realpath(__file__)), '/usr/local/share/kyle-pi']
@@ -74,6 +79,7 @@ SCREEN_URL = os.environ.get('KYLE_SCREEN_URL') or release_screen_url()
 SERVER = SCREEN_URL.rsplit('/screen', 1)[0]
 COOKIE = 'kyle_screen'
 WIFI_PAGE = os.environ.get('KYLE_WIFI_PAGE', '/usr/local/share/kyle-pi/wifi.html')
+STARTING_PAGE = os.environ.get('KYLE_STARTING_PAGE', '/usr/local/share/kyle-pi/starting.html')
 SETTINGS_PAGE = os.environ.get('KYLE_SETTINGS_PAGE', '/usr/local/share/kyle-pi/settings.html')
 VERSION_FILE = os.environ.get('KYLE_VERSION_FILE', '/usr/local/share/kyle-pi/VERSION')
 
@@ -102,6 +108,7 @@ SCREEN_ORIGIN, SCREEN_PATH = origin_of(SCREEN_URL), path_of(SCREEN_URL)
 def page_kind(url, origin=None):
     """Which of our two pages a document is, by its address: 'screen' (the Kyle screen page, at the screen's own
     address and nowhere else on that server, which also serves apps and previews), 'wifi' (the Pi's own Wi-Fi file),
+    'settings' or 'starting' (its other files; starting may ask for nothing),
     or None: any other page, which never gets the native bridge. origin, when given, is the document's own origin as
     Chromium reports it: it must agree, so a sandboxed or framed copy of an address doesn't count."""
     if not isinstance(url, str):
@@ -109,7 +116,7 @@ def page_kind(url, origin=None):
     if SCREEN_ORIGIN and origin_of(url) == SCREEN_ORIGIN and path_of(url) == SCREEN_PATH:
         return 'screen' if origin is None or origin == SCREEN_ORIGIN else None
     bare = url.split('#', 1)[0].split('?', 1)[0]
-    for kind, path in (('wifi', WIFI_PAGE), ('settings', SETTINGS_PAGE)):
+    for kind, path in (('wifi', WIFI_PAGE), ('settings', SETTINGS_PAGE), ('starting', STARTING_PAGE)):
         if bare == 'file://' + path:
             return kind if origin is None or origin.startswith('file:') else None
     return None
@@ -121,10 +128,21 @@ LOCAL_PAGE_MODULES = {'wifi': ('wifi',), 'settings': ('settings', 'wifi')}
 SCREEN_MAY = {'settings': ('open',)}
 
 
+# What Kyle may ask over the Pi's own connection (0.25), beside its device modules' tools. The rest is the screen page's.
+BASE_ONLY = {'sense.mic'}   # the owner's AI and website choose the mic; a page never does
+BASE_MODULES = ('chime', 'client', 'display', 'modules', 'settings', 'shared', 'status')
+
+
 def allowed(kind, module, action):
+    if kind == 'base':
+        return f'{module}.{action}' in BASE_ONLY or (module in BASE_MODULES and (module, action) != ('status', 'dismiss')) or modules.has(module)
+    if f'{module}.{action}' in BASE_ONLY:
+        return False
     if kind == 'screen':
         return module not in SCREEN_MAY or action in SCREEN_MAY[module]
     return module in LOCAL_PAGE_MODULES.get(kind, ())
+
+
 CHECK_EVERY, HUNG_AFTER, RETRY_EVERY = 5, 20, 15
 STRAY_AFTER = 10  # seconds on a page that isn't ours before the tab is sent back to the screen
 # The monitor's brightness before screen.sleep, so wake (or the next start) puts it back.
@@ -584,26 +602,31 @@ class Page:
             c = json.loads(p['command'])
         except Exception:
             return
+        self.run(c, kind, lambda r: self.reply(p['id'], r))
+
+    def run(self, c, kind, reply):
+        """One command, from a page in the tab or from Kyle by the Pi's own connection (kind "base"). reply takes its answer."""
         name = f"{c.get('module')}.{c.get('action')}"
         if not allowed(kind, c.get('module'), c.get('action')):
             # The Wi-Fi page joins networks; the settings page changes this screen's and its modules' settings. Each
             # goes back to the screen. Nothing else is theirs to ask.
-            log('Refused', name, 'from the', kind, 'page')
-            self.reply(p['id'], {'status': 'failed', 'code': 'not_allowed', 'error': f'The {kind} page can\'t ask for {name}.'})
+            log('Refused', name, 'from the', kind, 'page' if kind != 'base' else 'connection')
+            reply({'status': 'failed', 'code': 'not_allowed', 'error': f'The {kind} page can\'t ask for {name}.' if kind != 'base'
+                   else f'This Pi has no {name}.'})
             return
         if name == 'live.look' and (c.get('args') or {}).get('source') == 'camera':
-            self.reply(p['id'], self.camera_look(c['id']))
+            reply(self.camera_look(c['id']))
         elif name == 'live.look':
-            self.reply(p['id'], self.look(c['id']))
+            reply(self.look(c['id']))
         elif name in ('live.publish', 'live.unpublish', 'live.extend'):
             # Live routes (0.10): this Pi sends its camera or a stream; {status, value} or {status, error, code}.
             try:
-                self.reply(p['id'], {'status': 'done', 'value': publisher.run(c.get('action'), c.get('args') or {})})
+                reply({'status': 'done', 'value': publisher.run(c.get('action'), c.get('args') or {})})
             except AppError as e:
-                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+                reply({'status': 'failed', 'code': e.code, 'error': str(e)})
             except Exception as e:
                 log(name, 'failed:', e)
-                self.reply(p['id'], {'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
+                reply({'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
         elif c.get('module') == 'status':
             # The status view (0.18): status.view from the owner's AI; status.dismiss from a tap on the view itself.
             a = c.get('args') or {}
@@ -615,135 +638,150 @@ class Page:
                     modules.dismissed(a.get('module'), a.get('job'))
                 else:
                     raise AppError('unknown', f'There\'s no {name}.')
-                self.reply(p['id'], {'status': 'done', 'result': v})
+                reply({'status': 'done', 'result': v})
             except AppError as e:
-                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+                reply({'status': 'failed', 'code': e.code, 'error': str(e)})
         elif name == 'display.rotate':
             try:
-                self.reply(p['id'], {'status': 'done', 'result': rotate.set((c.get('args') or {}).get('degrees'))})
+                reply({'status': 'done', 'result': rotate.set((c.get('args') or {}).get('degrees'))})
             except AppError as e:
-                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+                reply({'status': 'failed', 'code': e.code, 'error': str(e)})
+        elif name == 'sense.mic':
+            try:
+                reply({'status': 'done', 'result': shared_mic.tool(c.get('args') or {})})
+            except AppError as e:
+                reply({'status': 'failed', 'code': e.code, 'error': str(e)})
+        elif c.get('module') == 'shared' or (kind == 'base' and c.get('module') == 'settings'):
+            # The registry's items, for the owner's AI (0.25); and the settings on this device's page on the Kyle website.
+            try:
+                run = modules.shared if c['module'] == 'shared' else settings.remote
+                reply({'status': 'done', 'result': run(c.get('action'), c.get('args') or {})})
+            except (AppError, device_module.ToolError) as e:
+                reply({'status': 'failed', 'code': e.code, 'error': str(e)})
+            except Exception as e:
+                log(name, 'failed:', type(e).__name__)
+                reply({'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
         elif c.get('module') == 'modules':
             a = c.get('args') or {}
             try:
                 if c.get('action') not in ('add', 'remove'):
                     raise AppError('unknown', f'There\'s no {name}.')
-                self.reply(p['id'], {'status': 'done', 'result': root(f'modules.{c["action"]}', {'name': a.get('name')}, timeout=90)})
+                reply({'status': 'done', 'result': root(f'modules.{c["action"]}', {'name': a.get('name')}, timeout=90)})
             except AppError as e:
-                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
-        elif c.get('module') in modules.names():
+                reply({'status': 'failed', 'code': e.code, 'error': str(e)})
+        elif modules.has(c.get('module')):
             # A device module's tool (0.17): the answer is the ack's result, which the AI gets from device_action.
             try:
-                self.reply(p['id'], {'status': 'done', 'result': modules.run(c['module'], c.get('action'), c.get('args') or {},
-                                                                              fetch=fetch_file)})
+                reply({'status': 'done', 'result': modules.run(c['module'], c.get('action'), c.get('args') or {},
+                                                                              fetch=fetch_file, picture=lambda image: self.module_picture(c['id'], image))})
             except device_module.ToolError as e:
-                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+                reply({'status': 'failed', 'code': e.code, 'error': str(e)})
             except Exception as e:
                 log(name, 'failed:', e)
-                self.reply(p['id'], {'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
+                reply({'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
         elif c.get('module') in FEED_MODULES:
             # The page's mic, camera and sense calls (in a live session): {status, value} or {status, error, code}.
             try:
-                self.reply(p['id'], {'status': 'done', 'value': FEED_MODULES[c['module']].run(c.get('action'), c.get('args') or {})})
+                reply({'status': 'done', 'value': FEED_MODULES[c['module']].run(c.get('action'), c.get('args') or {})})
             except AppError as e:
-                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+                reply({'status': 'failed', 'code': e.code, 'error': str(e)})
             except Exception as e:
                 log(name, 'failed:', e)
-                self.reply(p['id'], {'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
+                reply({'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
         elif name == 'chime.play':
             sound = (c.get('args') or {}).get('sound') or 'chime'
             if sound not in SOUNDS:
-                self.reply(p['id'], {'status': 'failed', 'error': f'This Pi has no sound "{sound}".'})
+                reply({'status': 'failed', 'error': f'This Pi has no sound "{sound}".'})
                 return
-            self.reply(p['id'], {'status': 'done'})  # as the Android app: the ack, then the sound
+            reply({'status': 'done'})  # as the Android app: the ack, then the sound
             play(sound)
         elif name == 'screen.sleep':
-            self.reply(p['id'], {'status': 'done'})
+            reply({'status': 'done'})
             power.sleep(self)
         elif name == 'screen.wake':
-            self.reply(p['id'], {'status': 'done'})
+            reply({'status': 'done'})
             power.wake(self)
         elif name == 'screen.brightness':
             # The page's schedule brightness (0.14): {level: 0-100} or {level: null} for full. failed/no_ddc: the page dims with a cover.
             level = (c.get('args') or {}).get('level')
             if level is not None and (not isinstance(level, int) or isinstance(level, bool) or not 0 <= level <= 100):
-                self.reply(p['id'], {'status': 'failed', 'code': 'bad_args', 'error': 'level is 0-100, or null for full.'})
+                reply({'status': 'failed', 'code': 'bad_args', 'error': 'level is 0-100, or null for full.'})
                 return
             if power.brightness(level):
-                self.reply(p['id'], {'status': 'done', 'value': {'ddc': True}})
+                reply({'status': 'done', 'value': {'ddc': True}})
             else:
-                self.reply(p['id'], {'status': 'failed', 'code': 'no_ddc', 'error': 'This screen has no brightness control.'})
+                reply({'status': 'failed', 'code': 'no_ddc', 'error': 'This screen has no brightness control.'})
         elif name == 'clock.zone':
             r = set_zone((c.get('args') or {}).get('zone'))
-            self.reply(p['id'], r)
+            reply(r)
             if r.get('changed'):
                 threading.Thread(target=self.zone_check, args=(r['zone'],), daemon=True).start()
         elif c.get('module') == 'app':
             # The page's app host (SPEC §4): the answer is {status, value} or {status, error, code}.
             try:
-                self.reply(p['id'], {'status': 'done', 'value': apps.run(c.get('action'), c.get('args') or {})})
+                reply({'status': 'done', 'value': apps.run(c.get('action'), c.get('args') or {})})
             except AppError as e:
-                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+                reply({'status': 'failed', 'code': e.code, 'error': str(e)})
             except Exception as e:
                 log('app.' + str(c.get('action')), 'failed:', e)
-                self.reply(p['id'], {'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
+                reply({'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
         elif name == 'client.update':
             # kyle-update (root) restarts this service and the kiosk; device modules are their own services and keep
             # running (a print goes on). It logs to the journal.
             try:
                 root('update.start', timeout=30)
                 log('client.update: kyle-update started')
-                self.reply(p['id'], {'status': 'done'})
+                reply({'status': 'done'})
             except AppError as e:
-                self.reply(p['id'], {'status': 'failed', 'error': str(e)})
+                reply({'status': 'failed', 'error': str(e)})
         elif c.get('module') == 'wifi':
             # Wi-Fi (0.13): the menu's Settings › Wi-Fi, and the page the Pi shows when it can't reach Kyle. Local only:
             # Kyle never sees a network or a password. open and done move this tab between the screen and the Wi-Fi page.
             act = c.get('action')
             try:
                 if act == 'open':
-                    self.reply(p['id'], {'status': 'done'})
+                    reply({'status': 'done'})
                     self.go(wifi_page_url(rotate=(c.get('args') or {}).get('view') == 'rotate'))
                 elif act in ('turn', 'keep', 'back'):
-                    self.reply(p['id'], {'status': 'done', 'value': rotate.run(act)})
+                    reply({'status': 'done', 'value': rotate.run(act)})
                 elif act == 'done':
-                    self.reply(p['id'], {'status': 'done'})
+                    reply({'status': 'done'})
                     self.go(settings_page_url() if (c.get('args') or {}).get('to') == 'settings' else SCREEN_URL)
                 else:
-                    self.reply(p['id'], {'status': 'done', 'value': wifi.run(act, c.get('args') or {})})
+                    reply({'status': 'done', 'value': wifi.run(act, c.get('args') or {})})
             except AppError as e:
-                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+                reply({'status': 'failed', 'code': e.code, 'error': str(e)})
             except Exception as e:
                 log(name, 'failed:', e)
-                self.reply(p['id'], {'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
+                reply({'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
         elif c.get('module') == 'settings':
             # Settings (0.23): the Pi's own page for this screen and its modules. Local, like Wi-Fi: it works offline.
             act, a = c.get('action'), c.get('args') or {}
             try:
                 if act == 'open':
-                    self.reply(p['id'], {'status': 'done'})
+                    reply({'status': 'done'})
                     self.go(settings_page_url())
                 elif act == 'done':
-                    self.reply(p['id'], {'status': 'done'})
+                    reply({'status': 'done'})
                     self.go(SCREEN_URL)
                 elif act == 'wifi':
-                    self.reply(p['id'], {'status': 'done'})
+                    reply({'status': 'done'})
                     self.go(wifi_page_url(rotate=a.get('view') == 'rotate', back=True))
                 else:
-                    self.reply(p['id'], {'status': 'done', 'value': settings.run(act, a)})
+                    reply({'status': 'done', 'value': settings.run(act, a)})
             except (AppError, device_module.ToolError) as e:
-                self.reply(p['id'], {'status': 'failed', 'code': e.code, 'error': str(e)})
+                reply({'status': 'failed', 'code': e.code, 'error': str(e)})
             except Exception as e:
                 log(name, 'failed:', e)
-                self.reply(p['id'], {'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
+                reply({'status': 'failed', 'code': 'failed', 'error': 'It failed on the Pi.'})
         elif name in ('client.restart', 'client.reset'):
             # Restart and reset (0.12.2): from the screen's menu (⋯ › Settings) or the owner's AI. The ack first, then
             # a moment for it to reach Kyle, then the reboot. A reset forgets this screen first: Kyle has already
             # unpaired it, and the Pi comes back with a new code.
-            self.reply(p['id'], {'status': 'done'})
+            reply({'status': 'done'})
             threading.Thread(target=restart_pi, args=(name == 'client.reset',), daemon=True).start()
         else:
-            self.reply(p['id'], {'status': 'failed', 'error': f'This Pi has no {name}.'})
+            reply({'status': 'failed', 'error': f'This Pi has no {name}.'})
 
     def go(self, url):
         """Move the tab between the screen and the Wi-Fi page with no history: a Back key mustn't land on a stale page."""
@@ -774,9 +812,13 @@ class Page:
             return {'status': 'failed', 'error': str(e)}
         return self.upload(command_id, base64.b64encode(jpeg).decode(), 'live.look: camera still')
 
+    def module_picture(self, command_id, data):
+        """A device module's picture for the AI that called its tool (0.27): None once Kyle has it, else why not."""
+        r = self.upload(command_id, data, 'module picture')
+        return None if r['status'] == 'done' else r['error']
+
     def upload(self, command_id, data, what):
-        cookies = self.call('Network.getCookies', {'urls': [SERVER + '/screen']})
-        secret = next((k['value'] for k in (cookies or {}).get('result', {}).get('cookies', []) if k['name'] == COOKIE), None)
+        secret = screen_cookie(self) or current_cookie()   # with no page, the Pi's own copy
         if not secret:
             return {'status': 'failed', 'error': "The Pi doesn't have this screen's cookie."}
         req = urllib.request.Request(SERVER + '/screen/capture', method='POST',
@@ -1179,6 +1221,18 @@ def cec_device():
     return None, None
 
 
+def touchscreen(root='/sys/class/input'):
+    """Whether a touchscreen is attached: an input that points straight at what it shows (INPUT_PROP_DIRECT, bit 1) and has
+    a position (ABS_X, bit 0). A mouse, a touchpad and a TV's remote don't."""
+    def bits(path):
+        try:
+            with open(path) as f:
+                return int(f.read().split()[-1], 16)  # the lowest word is last
+        except (OSError, ValueError, IndexError):
+            return 0
+    return any(bits(d + '/properties') & 2 and bits(d + '/capabilities/abs') & 1 for d in glob.glob(root + '/input*'))
+
+
 def cec_setup():
     """Tell the TV we're a playback device, so its remote's keys come to us. Best effort."""
     if not shutil.which('cec-ctl') or not glob.glob('/dev/cec*'):
@@ -1230,7 +1284,7 @@ def report():
     caps = ['user', 'chime', 'input', 'store', 'source', 'module']
     if Speech.engine()[0]:
         caps.insert(1, 'tts')
-    inputs = ['keyboard'] + (['remote'] if cec_device()[0] or glob.glob('/dev/cec*') else [])
+    inputs = (['touch'] if touchscreen() else []) + ['keyboard'] + (['remote'] if cec_device()[0] or glob.glob('/dev/cec*') else [])
     hw = hardware()
     return {'layer': 2, 'capabilities': caps, 'inputs': inputs, 'hardware': {'speaker': True, 'camera': hw['camera'], 'mic': hw['mic']}, 'owner': {}}
 
@@ -1238,6 +1292,39 @@ def report():
 def screen_cookie(page):
     cookies = page.call('Network.getCookies', {'urls': [SERVER + '/screen']})
     return next((k['value'] for k in (cookies or {}).get('result', {}).get('cookies', []) if k['name'] == COOKIE), None)
+
+
+LOGIN_FILE = os.path.join(os.environ.get('KYLE_PI_STATE', '/var/lib/kyle-pi/screen'), 'login')
+
+
+class Login:
+    """This Pi's cookie: who it is to Kyle. The browser has it; the helper keeps a copy in its own state (0.25), so what
+    it does with Kyle goes on with no page, or no screen at all. The browser's is right whenever there is one: a Pi
+    that's paired again has a new one. A reset erases both."""
+
+    def __init__(self, path=LOGIN_FILE):
+        self.path, self.lock, self.kept = path, threading.Lock(), None
+
+    def get(self, page=None):
+        page = page or apps.page
+        secret = page and not page.dead and screen_cookie(page)
+        with self.lock:
+            if self.kept is None:
+                try:
+                    with open(self.path) as f:
+                        self.kept = f.read().strip()
+                except OSError:
+                    self.kept = ''
+            if secret and secret != self.kept:
+                self.kept = secret
+                try:
+                    device_module.private_write(self.path, secret)
+                except OSError as e:
+                    log('login: not kept:', type(e).__name__)
+            return self.kept or None
+
+
+login = Login()
 
 
 class Apps:
@@ -1251,8 +1338,7 @@ class Apps:
         self.speech = Speech()
 
     def fetch_keys(self):
-        page = self.page
-        secret = page and not page.dead and screen_cookie(page)
+        secret = login.get(self.page)
         if not secret:
             return None
         req = urllib.request.Request(SERVER + '/screen/keys', headers={'Cookie': f'{COOKIE}={secret}', 'Cache-Control': 'no-store'})
@@ -1313,19 +1399,140 @@ MIC_FILE = os.environ.get('KYLE_MIC_FILE') or None
 CAMERA_FILE = os.environ.get('KYLE_CAMERA_FILE') or None
 
 
-def mic_device(asound='/proc/asound'):
-    """The ALSA capture device to listen with: KYLE_MIC_DEVICE, else the first USB card that records (a webcam's
-    mic, a USB mic), else any card that records. None when there's none."""
-    if os.environ.get('KYLE_MIC_DEVICE'):
-        return os.environ['KYLE_MIC_DEVICE']
-    found = []
-    for card in sorted(glob.glob(os.path.join(asound, 'card[0-9]*'))):
-        n = card.rsplit('card', 1)[1]
-        pcm = sorted(glob.glob(os.path.join(card, 'pcm[0-9]*c')))
-        if pcm:
-            dev = os.path.basename(pcm[0])[3:-1]
-            found.append((not os.path.exists(os.path.join(card, 'usbid')), f'plughw:{n},{dev}'))
-    return min(found)[1] if found else None
+class SharedMic:
+    """The Pi's mic, which sense_mic.py opens and shares with the modules (0.26): its state, and what the owner chooses
+    about it, for the AI (sense.mic), the Settings page and the website. The helper itself only listens in a session."""
+
+    FRESH = 2      # s an answer stands for
+    TOOL = {'name': 'sense.mic', 'about': 'Which mic this Pi listens with, for live sessions and for modules like birds: its own (plugged in), or a '
+            'remote mic (a small Pi with a USB mic) on its network. With no arguments it looks for remote mics and says what is in use. Pairing takes a '
+            'remote mic for this Pi alone. Change things only when your human asks.', 'ttl': 40,
+            'args': {'use': {'type': 'string', 'enum': ['pi', 'remote'], 'description': 'pi: the mic plugged into it. remote: the remote mic it is paired with.'},
+                     'pair': {'type': 'string', 'description': 'Pair with this remote mic: its id, as this action lists it.', 'maxLength': 64},
+                     'unpair': {'type': 'boolean', 'description': 'true: let the remote mic go, so another device can pair with it.'},
+                     'live_listening': {'type': 'boolean', 'description': 'Whether you may hear, as text, what people near the remote mic say, in a live session. They can\'t '
+                                        'see this screen, so it is off until your human turns it on or asks you to. Modules hear it either way.'}}}
+    SAYS = {'connected': 'connected', 'mic_failed': 'its mic isn\'t working', 'connecting': 'connecting', 'ready': 'not in use', 'silent': 'not answering'}
+
+    def __init__(self, path=None, call=None):
+        self.path = path or os.environ.get('SENSE_MIC_SOCKET', '/run/sense-mic/mic.sock')
+        self.call = call or device_module.call
+        self.last, self.at, self.lock, self.ever = None, 0.0, threading.Lock(), None
+
+    def ask(self, op, timeout=10, **a):
+        try:
+            r = self.call(self.path, {'op': op, **a}, timeout=timeout)
+        except device_module.IPCError:
+            raise AppError('unavailable', 'The Pi\'s mic service isn\'t answering. Try again in a moment.')
+        if not r.get('ok'):
+            raise AppError(r.get('code') or 'failed', r.get('error') or 'It failed on the Pi.')
+        with self.lock:
+            self.last, self.at = r['value'], time.monotonic()
+            self.ever = r['value']
+        return r['value']
+
+    def status(self):
+        """The last answer, or a new one; None when nobody answers."""
+        with self.lock:
+            if self.last and time.monotonic() - self.at < self.FRESH:
+                return self.last
+        try:
+            return self.ask('status', timeout=3)
+        except AppError:
+            with self.lock:
+                self.last = None
+            return None
+
+    def known(self):
+        """The same, or what it last said: a restart of the mic's service isn't news for Kyle."""
+        return self.status() or self.ever
+
+    def usable(self):
+        """Whether a live session may listen now."""
+        return (self.known() or {}).get('live_ok') is True
+
+    # -- the settings, the same on the Pi's page and the website
+
+    def settings(self, v=None):
+        v = v or self.known()
+        if not v or not (v['plugged_in'] or v['remote'] or v['remotes']):
+            return []
+        r = v['remote']
+        return [{'type': 'choice', 'key': 'mic', 'label': 'Mic', 'about': 'One at a time, for everything that listens.', 'choices': [{'value': 'pi', 'label': 'This Pi'}, {'value': 'remote', 'label': 'Remote'}]},
+                {'type': 'info', 'key': 'remote', 'label': 'Remote'}] + ([
+                {'type': 'switch', 'key': 'live', 'label': 'Live listening', 'about': 'Lets your AI hear what people near the remote mic say, during a live session.'},
+                {'type': 'button', 'action': 'unpair', 'label': 'Unpair the remote', 'about': 'Another device can pair with it then.'}] if r else [])
+
+    def values(self, v=None):
+        v = v or self.ask('status', timeout=3)
+        r = v['remote']
+        return {'mic': v['use'] if v['there'] else '', 'remote': f'{r["name"]}, {self.SAYS[r["state"]]}' if r else 'None paired', **({'live': v['live']} if r else {})}
+
+    def choose(self, key, value):
+        """One of the settings. On a Pi with no remote, "Remote" pairs the free one it finds, when there's just one."""
+        if key == 'live':
+            return self.values(self.ask('set', live=value))
+        if value == 'remote' and not self.ask('status')['remote']:
+            found = self.ask('scan', wait=True, timeout=40)['remotes']
+            free = [x for x in found if x['state'] == 'free']
+            if len(free) > 1:
+                raise AppError('failed', 'Several remote mics answered. Ask your AI to pick one.')
+            if not free:
+                raise AppError('failed', 'The remote mic found is paired with another device.' if found else
+                               'No remote mic found. It has to be on, and on the same network as this Pi.')
+            return self.values(self.ask('pair', id=free[0]['id'], timeout=40))
+        return self.values(self.ask('set', use=value))
+
+    def unpair(self):
+        v = self.ask('unpair', timeout=30)
+        return {**self.values(v), **({'note': v['note']} if v.get('note') else {})}
+
+    def seen(self):
+        """The remote mics this Pi hears, for Kyle: its own, then the others."""
+        v = self.known()
+        if not v:
+            return []
+        r = v['remote']
+        return ([{'id': r['id'], 'name': r['name'], 'state': 'yours', 'answers': r['state'] != 'silent'}] if r else []) + \
+            [{k: x[k] for k in ('id', 'name', 'state')} for x in v['remotes']]
+
+    # -- the owner's AI
+
+    def tool(self, a):
+        """sense.mic."""
+        given = {k: v for k, v in a.items() if v is not None}
+        if a.get('unpair') is False:
+            del given['unpair']
+        if len(given) > 1 and set(given) != {'use', 'live_listening'}:
+            raise AppError('bad_args', 'pair and unpair go by themselves.')
+        note = None
+        if 'pair' in given:
+            v = self.ask('scan', wait=True, timeout=40)
+            hits = [x for x in v['remotes'] if x['id'].startswith(given['pair']) or x['name'] == given['pair']] if given['pair'] else []
+            if len(hits) != 1:
+                raise AppError('failed', 'Several remote mics have that name: give the id.' if hits else 'This Pi doesn\'t hear that remote mic. With no arguments, sense.mic lists the ones it hears.')
+            v = self.ask('pair', id=hits[0]['id'], timeout=40)
+            note = 'Paired and in use. Live listening is off for it until your human wants it.'
+        elif 'unpair' in given:
+            v = self.ask('unpair', timeout=30)
+            note = v.get('note') or 'Unpaired.'
+        elif given:
+            v = self.ask('set', **{k2: given[k] for k, k2 in (('use', 'use'), ('live_listening', 'live')) if k in given})
+        else:
+            v = self.ask('scan', wait=True, timeout=40)
+        r = v['remote']
+        out = {'in_use': 'remote' if v['use'] == 'remote' else 'pi' if v['plugged_in'] else None, 'plugged_in': bool(v['plugged_in']), 'listening_now': v['listeners']}
+        if v['error']:
+            out['problem'] = v['error']
+        if r:
+            out['remote'] = {**{k: x for k, x in r.items() if k != 'id'}, 'id': r['id'][:16], 'state': self.SAYS[r['state']], 'live_listening': v['live']}
+        out['nearby'] = [{'id': x['id'][:16], 'name': x['name'], 'state': 'free' if x['state'] == 'free' else 'paired with another device'} for x in v['remotes']]
+        if not note and not given and not out['nearby'] and not r:
+            note = 'No remote mic answered. It has to be on, on this same network, and it only joins 2.4 GHz Wi-Fi. It needs a minute or two after its first start.'
+        return {**out, **({'note': note} if note else {})}
+
+
+shared_mic = SharedMic()
 
 
 def camera_device(sysfs='/sys/class/video4linux'):
@@ -1347,7 +1554,7 @@ def camera_device(sysfs='/sys/class/video4linux'):
 
 def hardware():
     """What this Pi has now, for the report and the user agent (kyle-kiosk asks with --hardware)."""
-    return {'mic': bool(MIC_FILE or mic_device()), 'camera': bool(CAMERA_FILE or camera_device())}
+    return {'mic': bool(MIC_FILE) or shared_mic.usable(), 'camera': bool(CAMERA_FILE or camera_device())}
 
 
 def feeds_installed():
@@ -1437,7 +1644,7 @@ class Mic:
 
     def __init__(self):
         self.state, self.error, self.session = 'off', None, None
-        self.proc, self.gen = None, 0
+        self.proc, self.gen, self.waiting = None, 0, False
         self.lock = threading.RLock()
         self.level, self.last_heard, self.started = 0.0, None, 0.0
         self.levels = []  # for sense: the levels since its last reading
@@ -1492,30 +1699,48 @@ class Mic:
     def open(self):
         self.gen += 1
         g = self.gen
-        device = None if MIC_FILE else mic_device()
         if not feeds_installed():
             return self.fail('The speech engine isn\'t installed on this Pi yet.')
-        if not MIC_FILE and not device:
-            return self.fail('This Pi has no mic. Plug in a USB mic or webcam.')
-        args = ['mic', '--file', MIC_FILE] if MIC_FILE else ['mic', '--device', device]
+        if not MIC_FILE and not shared_mic.usable():
+            return self.gone()
+        args = ['mic', '--file', MIC_FILE] if MIC_FILE else ['mic', '--socket', shared_mic.path]
         self.error = None
         self.proc = Sidecar(args, lambda m: self.msg(m, g), lambda m: self.ended(m, g))
         # It's listening once the model has loaded ({"ready"}); a second or two on a Pi 4.
         deadline = time.time() + 30
-        while self.gen == g and self.state not in ('listening', 'unavailable') and time.time() < deadline:
+        while self.gen == g and self.proc and self.state not in ('listening', 'unavailable') and time.time() < deadline:
             self.lock.release()
             time.sleep(0.1)
             self.lock.acquire()
-        if self.gen == g and self.state not in ('listening', 'unavailable'):
+        if self.gen == g and self.proc and self.state not in ('listening', 'unavailable'):
             self.fail('The speech engine didn\'t start in 30 s.')
 
     def close(self):
         self.gen += 1
+        self.waiting = False
         if self.proc:
             self.proc.stop()
             self.proc = None
         self.level = 0.0
         page_eval('window.__kyleMicLevel && window.__kyleMicLevel(0)')
+
+    def gone(self):
+        """No mic to listen with, or live listening is off for the remote one. The session is kept: watch() listens once there is."""
+        self.close()
+        # The page has no button for "none", and says nothing to the agent. One that was listening goes off.
+        self.set('none' if self.state in ('off', 'none') else 'off')
+        self.waiting = True
+
+    def watch(self, every=5.0):
+        while True:
+            time.sleep(every)
+            self.look()
+
+    def look(self):
+        if self.waiting and self.session and shared_mic.usable():
+            with self.lock:
+                if self.waiting and self.session:
+                    self.open()
 
     def fail(self, message, state='unavailable'):
         self.close()
@@ -1556,6 +1781,9 @@ class Mic:
     def ended(self, m, g):
         with self.lock:
             if g == self.gen and self.session:
+                if not MIC_FILE and not shared_mic.usable():   # unplugged, or Live listening was switched off
+                    log('mic:', m.get('error'))
+                    return self.gone()
                 self.fail(m.get('error') or 'The mic stopped.')
 
     def heard(self, m):
@@ -2071,10 +2299,9 @@ def public_host(host):
 
 
 def as_screen(path, body, timeout=15, page=None):
-    """POST JSON to Kyle as this screen (its cookie from the page): (HTTP status, answer or None). Status 0 when there's
+    """POST JSON to Kyle as this screen (its cookie, from Login): (HTTP status, answer or None). Status 0 when there's
     no cookie or Kyle wasn't reached. The one way the helper talks to Kyle as the screen (review C21)."""
-    page = page or apps.page
-    secret = page and not page.dead and screen_cookie(page)
+    secret = login.get(page)
     if not secret:
         return 0, None
     req = urllib.request.Request(SERVER + path, method='POST', data=json.dumps(body).encode(),
@@ -2100,8 +2327,7 @@ def fetch_file(h, page=None):
     url = h.get('url') or ''
     if not url.startswith(SERVER + '/screen/file/'):
         raise device_module.ToolError('bad_args', 'That file link isn\'t from this screen\'s Kyle.')
-    page = page or apps.page
-    secret = page and not page.dead and screen_cookie(page)
+    secret = login.get(page)
     if not secret:
         raise device_module.ToolError('unavailable', 'The Pi doesn\'t have this screen\'s cookie.')
     want, digest, got = h['bytes'], hashlib.sha256(), 0
@@ -2195,10 +2421,11 @@ def iso_time(t):
 
 # Device abilities with Kyle's contract (Kyle device protocol, section 15): declared by name alone, and Kyle's
 # description, args and wait apply. 0.16: the Pi declares them instead of the chime and screen user-agent tokens.
-ABILITIES = [{'name': 'chime.play'}, {'name': 'screen.wake'}, {'name': 'screen.sleep'}]
+CHIME = {'name': 'chime.play'}
+SCREEN_POWER = [{'name': 'screen.wake'}, {'name': 'screen.sleep'}]
 
 
-PROTOCOL = '1.5'  # the device protocol this Pi speaks (section 16; 1.5: which machine it is, sent before pairing)
+PROTOCOL = '1.9'  # the device protocol this Pi speaks (section 9; 1.9: why a module isn't running; 1.8: a module's picture with its answer; 1.7: its mic comes and goes in the modules message, with the remote mics it hears)
 
 
 SERIAL_FILES = ('/proc/device-tree/serial-number', '/sys/firmware/devicetree/base/serial-number')
@@ -2219,79 +2446,121 @@ def hardware_id(files=SERIAL_FILES):
     return None
 
 
-def send_hardware(hw, state, cookie=None, post=None):
+def send_hardware(hw, state, cookie=None, post=None, now=time.monotonic):
     """Tell Kyle which Pi this is, once for each cookie: a new cookie is a new screen to Kyle, until it's paired. Sent
     before pairing, while the code shows. True when there's nothing left to send."""
-    secret = cookie() if cookie else (apps.page and not apps.page.dead and screen_cookie(apps.page))
+    secret = (cookie or login.get)()
     if not secret:
         return False
     if state.get('sent') == secret:
         return True
+    if state.get('refused') == secret and now() < state['again']:
+        return False
     status, _ = (post or post_action)({'v': 1, 'type': 'hardware', 'id': hw})
     if status == 200:
         state['sent'] = secret
         log('hardware: Kyle knows which Pi this is')
-    # A Kyle that refuses it (an older one) is asked again in a minute; one that wasn't reached, soon.
-    state['wait'] = 0 if status in (0, 200) else 60
+    # Refused: asked again in a minute, but a new cookie at once. A card that was paired before starts with its old
+    # cookie, and the code for the new one can be typed within seconds: Kyle must know which Pi it is by then.
+    if status not in (0, 200):
+        state.update(refused=secret, again=now() + 60)
     return status == 200
 
 
-def watch_hardware_id(every=5.0):
+def watch_hardware_id(every=2.0):
     hw, state = hardware_id(), {}
     if not hw:
         log('hardware: this board has no serial number; set up again, it will be a new device')
         return
     while True:
-        state['wait'] = 0
         try:
             send_hardware(hw, state)
         except Exception as e:
             log('hardware:', type(e).__name__)
-        time.sleep(max(every, state['wait']))
-
-
-def declared_modules():
-    """The modules for a declaration, or nothing until the folder has been read: an empty list says there are none."""
-    return {'modules': modules.versions()} if modules.scanned else {}
-
-
-def declared_tools():
-    """The tools this Pi gives an AI (device tools v1): its chime and screen power always, and each running device
-    module's (0.17)."""
-    mods = modules.tools()
-    return ABILITIES + [ROTATE_TOOL] + MODULES_TOOLS + ([STATUS_TOOL] if mods else []) + mods
+        time.sleep(every)
 
 
 def current_cookie():
-    """The screen's cookie now, or None. A new one is a new screen to Kyle (paired again), which knows nothing it was told
+    """This Pi's cookie now, or None. A new one is a new screen to Kyle (paired again), which knows nothing it was told
     under the last."""
-    return screen_cookie(apps.page) if apps.page and not apps.page.dead else None
+    return login.get()
 
 
-def declare_tools(post=None, state={}, cookie=current_cookie):
-    """Tell Kyle the tools this Pi has when they change (a module came, went or changed its tools), and once for each
-    run and each cookie (so a list clears what a module left, and a Pi paired again says what it has). A
-    declaration replaces the last. True when Kyle has the current list."""
-    post = post or post_screen
-    tools = declared_tools()
-    mods = declared_modules()
-    key = (cookie(), json.dumps(tools, sort_keys=True), json.dumps(mods))
+def has_screen(drm='/sys/class/drm', since=time.monotonic()):
+    """False when nothing is plugged in to show a picture and the browser has had no page for 2 minutes since the start. A
+    screen that's only switched off can look unplugged, so a page that answers settles it."""
+    if apps.page and not apps.page.dead:
+        has_screen.seen = time.monotonic()
+        return True
+    if time.monotonic() - max(since, getattr(has_screen, 'seen', 0)) < 120:
+        return True
+    states = []
+    for f in glob.glob(os.path.join(drm, 'card*-*', 'status')):
+        try:
+            with open(f) as x:
+                states.append(x.read().strip())
+        except OSError:
+            pass
+    return not states or any(x != 'disconnected' for x in states)
+
+
+def screen_settings():
+    """The screen's own settings, for its page on the Kyle website: the ones the Pi's Settings page has. Wi-Fi isn't one:
+    a mistake from far away would cut the Pi off."""
+    now = time.monotonic()
+    if panel():
+        has = True
+    else:  # asking a monitor is slow (DDC/CI): once, and again every 10 minutes while it says no
+        asked, has = getattr(screen_settings, 'ddc', (None, False))
+        if not has and (asked is None or now - asked > 600):
+            has = os.path.exists(BRIGHTNESS_FILE) or get_level() is not None
+            screen_settings.ddc = (now, has)
+    return ([{'type': 'number', 'key': 'brightness', 'label': 'Brightness', 'min': 1, 'max': 100, 'step': 1, 'unit': '%'}] if has else []) + \
+        [{'type': 'choice', 'key': 'rotation', 'label': 'Rotation', 'about': 'Clockwise from how the screen is built.',
+          'choices': [{'value': d, 'label': f'{d}°' if d else 'None'} for d in (0, 90, 180, 270)]}]
+
+
+def modules_message():
+    """Everything on this Pi, in one message (protocol 1.6): its own parts (base, screens, sense), then each device module.
+    None until the modules folder has been read once: a message without them says there are none."""
+    if not modules.scanned:
+        return None
+    entries, screen = modules.entries(modules.shared_items()), has_screen()
+    own = [{'name': 'base', 'tools': MODULES_TOOLS + SHARED_TOOLS},
+           {'name': 'screens', 'tools': [CHIME] + (SCREEN_POWER + [ROTATE_TOOL] + ([STATUS_TOOL] if any(m['tools'] and m['running'] for m in entries) else [])
+                                                   if screen else []), 'settings': screen_settings() if screen else []},
+           {'name': 'sense', 'tools': [shared_mic.TOOL], 'streams': own_streams(), 'settings': shared_mic.settings(), 'remotes': shared_mic.seen()}]
+    version = pi_version()
+    return {'v': 1, 'type': 'modules', 'protocol': PROTOCOL, 'client': 'kyle-pi', **({'client_version': version} if version else {}),
+            'can': ['client', 'restart'], **({} if screen else {'screen': False}), 'modules': own + entries}
+
+
+def tell_modules(post=None, state={}, cookie=current_cookie, message=None):
+    """Tell Kyle what's on this Pi when it changes (a module came, went, or changed its tools or what it shares), and once
+    for each run and each cookie, so a Pi paired again says it all again. It replaces what Kyle had. True when Kyle has it."""
+    m = (message or modules_message)()
+    if m is None:
+        return False
+    key = (cookie(), json.dumps(m, sort_keys=True))
     if state.get('sent') == key:
         return True
-    if post({'v': 1, 'type': 'tools', 'tools': tools, 'protocol': PROTOCOL, **mods}):
-        state['sent'] = key
-        log('tools: declared', ', '.join(t['name'] for t in tools) or 'none')
-        return True
-    return False
+    a = (post or post_screen)(m)
+    if not a:
+        return False
+    state['sent'] = key
+    log('modules: Kyle has', ', '.join(x['name'] for x in m['modules']))
+    for x in a.get('refused') or []:
+        log('modules: Kyle refused', x.get('name'), '-', x.get('error'))
+    return True
 
 
 def watch_tools(every=5.0):
     began, had = time.monotonic(), False
     while True:
         try:
-            ok = declare_tools() and declare_streams()
+            ok = tell_modules()
         except Exception as e:
-            log('tools:', e)
+            log('modules:', type(e).__name__, e)
             ok = False
         had = had or ok
         # Refused or out of reach: not every 5 s for long. A Pi that just started has its network and pairing still to come.
@@ -2302,24 +2571,10 @@ def watch_tools(every=5.0):
 TRANSCRIPT_STREAM = {'name': 'transcript', 'kind': 'transcript', 'about': 'What this Pi\'s mic hears, as text, transcribed on this Pi (no sound leaves it)'}
 
 
-def declared_streams():
-    """The streams this Pi declares to Kyle: transcript when it has a mic, machine and room when it can publish them,
-    and each running device module's."""
+def own_streams():
+    """The Pi's own streams: transcript when it has a mic, machine and room when it can publish them."""
     has_mic = feeds_installed() and hardware()['mic']
-    return ([TRANSCRIPT_STREAM] if has_mic else []) + (STREAMS if publish_installed() else []) + modules.streams()
-
-
-def declare_streams(force=False, post=None, cookie=current_cookie):
-    """Tell Kyle the streams this Pi has, when they changed since it last did, or it was paired again (a declaration
-    replaces the last). True when Kyle has the current list."""
-    streams = declared_streams()
-    key = (cookie(), [x['name'] for x in streams])
-    if not streams or (not force and key == getattr(declare_streams, 'sent', None)):
-        return True
-    if (post or post_screen)({'type': 'streams', 'streams': streams, 'protocol': PROTOCOL, **declared_modules()}):
-        declare_streams.sent = key
-        return True
-    return False
+    return ([TRANSCRIPT_STREAM] if has_mic else []) + (STREAMS if publish_installed() else [])
 
 
 def module_items(post=None, every=5.0):
@@ -2331,10 +2586,7 @@ def module_items(post=None, every=5.0):
         s = sense.session
         if not s:
             continue
-        readings = modules.readings()
-        if readings:
-            declare_streams()
-        for stream, data in readings:
+        for stream, data in modules.readings():
             seq += 1
             item = {'kind': 'stream', 'v': 1, 'id': os.urandom(12).hex(), 'stream': stream, 't': iso_time(time.time()), 'seq': seq,
                     'session': s, 'data': data}
@@ -2348,7 +2600,7 @@ camera = Camera()
 sense = Sense(mic, camera)
 publisher = Publisher(camera, sense)
 notices = Notices(os.path.join(STATE, 'notices.json'))
-modules = module_host.Host(lambda op, args: root(op, args, timeout=60), log=log, notices=notices,
+modules = module_host.Host(lambda op, args: root(op, args, timeout=60), log=log, notices=notices, known=os.path.join(STATE, 'module-actions.json'),
                            save_rows=lambda module, rows: as_screen('/screen/action', {'v': 1, 'type': 'rows', 'module': module, 'rows': rows}, 30))
 modules.on_unclaimed = lambda: (log('modules: new hardware; checking for our module'), root('update.start', timeout=30))
 
@@ -2411,6 +2663,7 @@ class StatusView:
     ROTATE_EVERY, ROTATE_FOR, FINISHED_FOR = 180, 20, 600
     MODES = ('takeover', 'rotation', 'off')
 
+    PAIRING = "document.querySelector('.pair-card')"  # Kyle's page shows a pairing code: only a card that needs the screen lit (an alarm) covers it (0.28.1)
     APP_EVERY = 300  # s: a custom view's app is looked up again (a new push changes its address)
 
     def __init__(self, path, statuses, now=time.time, reading=lambda name: None, find_app=None, lift=lambda level: None):
@@ -2509,11 +2762,12 @@ class StatusView:
         want = (card, app and {k: app[k] for k in ('status', 'reading')}, app and app['applet'].get('base'))
         if want == self.shown and self.now() - self.sent_at < 10:
             return
+        hide = 'false' if 'brightness' in (card or {}) else self.PAIRING
         # The owner's app, where the page has it (Kyle's screen page runs it); else, or if it can't, the Pi's own view.
-        r = page.call('Runtime.evaluate', {'expression': f'(window.KyleStatusApp ? window.KyleStatusApp({json.dumps(app)}) : false)',
+        r = page.call('Runtime.evaluate', {'expression': f'(window.KyleStatusApp ? window.KyleStatusApp({hide} ? null : {json.dumps(app)}) : false)',
                                            'returnByValue': True}, timeout=5)
         shown = bool(app) and (r or {}).get('result', {}).get('result', {}).get('value') is True
-        page.call('Runtime.evaluate', {'expression': STATUS_JS + f';window.__kylePiStatus({json.dumps(None if shown else card)})'}, timeout=5)
+        page.call('Runtime.evaluate', {'expression': STATUS_JS + f';window.__kylePiStatus({hide} ? null : {json.dumps(None if shown else card)})'}, timeout=5)
         self.shown, self.sent_at = want, self.now()
 
     def run(self):
@@ -2546,6 +2800,21 @@ MODULES_TOOLS = [
     {'name': 'modules.remove', 'about': 'Take a module that came from Kyle\'s library off this Pi (not one the owner put '
      'there by hand, and not while it\'s busy). Its settings and history stay. Only when your human asks.',
      'args': {'name': {'type': 'string', 'description': 'The module\'s name.', 'required': True}}},
+]
+
+# What the modules keep and share (0.25, device_registry.py): the owner's AI only; Kyle never sends these on a lease.
+SHARED_TOOLS = [
+    {'name': 'shared.read', 'about': 'The values this device\'s modules keep and share. No name: every item, with who may read it and '
+     'who has. With a name: its value. A secret only says that it\'s set.',
+     'args': {'name': {'type': 'string', 'description': 'An item\'s full name, like "tc.birds/place". Leave it out to list them all.'}}},
+    {'name': 'shared.write', 'about': 'Change an item that a module made. The module may check the value first and refuse it. You can '
+     'replace a secret, but what you write is in your chat: pair again instead where the module can.',
+     'args': {'name': {'type': 'string', 'description': 'The item\'s full name, as shared.read lists it.', 'required': True},
+              'value': {'type': 'object', 'description': 'The whole new value, in the shape it has now: read it first.', 'required': True},
+              'rev': {'type': 'number', 'description': 'The rev you read. Refused if the item changed since.'}}},
+    {'name': 'shared.delete', 'about': 'Delete an item, like one left by a module that\'s gone. A module may make it again. Only when '
+     'your human asks.',
+     'args': {'name': {'type': 'string', 'description': 'The item\'s full name.', 'required': True}}},
 ]
 
 ROTATE_TOOL = {'name': 'display.rotate', 'about': 'Turn this screen\'s picture (touch follows) and keep it that way, for a '
@@ -2593,6 +2862,20 @@ def offline_after():
     """A new Pi with no network goes to the Wi-Fi page at once. One that has been online waits: at boot its Wi-Fi
     takes a few seconds to join."""
     return NO_NETWORK_AFTER if first_start() and no_network() else OFFLINE_AFTER
+
+
+def while_waiting(on_error, waited, since_try, online):
+    """Where the tab goes while Kyle's screen can't load, or None to stay: from Chromium's error page to the Pi's own
+    "Starting" page, from there to the screen once Kyle answers (asked at once, then every RETRY_EVERY seconds), and to
+    the Wi-Fi page when that takes too long."""
+    if waited > offline_after() and os.path.exists(WIFI_PAGE):
+        log('Kyle unreachable for', offline_after(), 's; showing the Wi-Fi page')
+        return wifi_page_url(offline=True, first=first_start())
+    if on_error and os.path.exists(STARTING_PAGE):
+        return 'file://' + STARTING_PAGE + '#' + SCREEN_URL
+    if since_try > RETRY_EVERY and (on_error or not no_network() and online()):
+        return SCREEN_URL
+    return None
 
 
 def first_start():
@@ -2774,6 +3057,8 @@ class Settings:
             return {'brightness': set_screen_brightness(pct)}
         if action not in ('set', 'press'):
             raise AppError('unknown', f'Settings has no {action}.')
+        if a.get('module') == 'sense':
+            return self.sense(action, a)
         name, items = self.find(a.get('module'))
         if action == 'set':
             item = next((i for i in items if i['type'] == 'view' and a.get('key') == 'view'
@@ -2793,6 +3078,49 @@ class Settings:
         args = {item['key']: self.check(item, a['value'])} if item.get('try') == act and a.get('value') is not None else {}
         r = self.host.run(name, act, args, timeout=60)
         return r if isinstance(r, dict) else {'done': True}
+
+    def sense(self, action, a):
+        """The Pi's mic: its rows are the helper's own."""
+        if action == 'press':
+            if a.get('action') != 'unpair':
+                raise AppError('bad_args', 'action is one of the mic\'s buttons.')
+            return shared_mic.unpair()
+        item = next((i for i in shared_mic.settings() if i['type'] in ('choice', 'switch') and i['key'] == a.get('key')), None)
+        if not item:
+            raise AppError('bad_args', 'key is one of the mic\'s settings.')
+        return shared_mic.choose(item['key'], self.check(item, a.get('value')))
+
+    def remote(self, action, a):
+        """The same settings on the device's page on the Kyle website (protocol 1.6): settings.list, set and press, with the
+        screen's own under "screens"."""
+        if action == 'list':
+            try:
+                shared_mic.ask('scan', timeout=3)   # someone opened the page: look again for remote mics, without waiting
+            except AppError:
+                pass
+            l = self.list(timeout=3)   # Kyle waits 4 s
+            own = {'brightness': l['screen']['brightness'], 'rotation': l['screen']['degrees']}
+            return {'modules': [{'module': 'screens', 'values': {k: v for k, v in own.items() if v is not None}}] +
+                    [{k: m[k] for k in ('module', 'values', 'error') if k in m} for m in l['modules']]}
+        if action == 'set' and a.get('module') == 'screens':
+            item = next((i for i in screen_settings() if i['key'] == a.get('key')), None)
+            if not item:
+                raise AppError('bad_args', 'key is one of the screen\'s settings.')
+            v = self.check(item, a.get('value'))
+            if item['key'] == 'rotation':
+                rotate.set(v)
+                return {}
+            set_screen_brightness(int(round(v)))
+            dimmed = power.asleep or power.wanted() is not None
+            return {'note': 'Saved. The screen is dimmed or off now, so it shows when that ends.'} if dimmed else {}
+        if action == 'press' and a.get('module') == 'sense' and a.get('action') == 'pair':
+            # From "Remote mic nearby" on the website: value is the remote's id.
+            shared_mic.ask('pair', id=a.get('value'), timeout=40)
+            return {}
+        if action not in ('set', 'press'):
+            raise AppError('unknown', f'Settings has no {action}.')
+        r = self.run(action, a)
+        return {'note': r['note']} if a.get('module') == 'sense' and r.get('note') else {}
 
     def find(self, module):
         for name, title, items in self.host.settings():
@@ -2816,17 +3144,26 @@ class Settings:
             raise AppError('bad_args', f'{item["label"]} can\'t be set here.')
         return v
 
-    def list(self):
-        out = []
-        for name, title, items in self.host.settings():
+    def list(self, timeout=10):
+        def one(m):
+            name, title, items = m
             try:
-                values, err = self.host.run(name, 'settings', {}, timeout=10) or {}, None
+                values, err = self.host.run(name, 'settings', {}, timeout=timeout) or {}, None
             except device_module.ToolError as e:
                 values, err = {}, str(e)
             values = {k: v for k, v in values.items() if isinstance(v, (str, int, float, bool))} if isinstance(values, dict) else {}
             if any(i['type'] == 'view' for i in items):
                 values['view'] = self.views.modes.get(name, 'takeover')
-            out.append({'module': name, 'title': title, 'items': items, 'values': values, **({'error': err} if err else {})})
+            return {'module': name, 'title': title, 'items': items, 'values': values, **({'error': err} if err else {})}
+
+        def own():
+            v = shared_mic.status()
+            items = shared_mic.settings(v) if v else []
+            return [{'module': 'sense', 'title': 'Mic', 'items': items, 'values': shared_mic.values(v)}] if items else []
+        # All at once, so one that's slow to answer holds up only itself.
+        mods = self.host.settings()
+        with ThreadPoolExecutor(max(1, len(mods))) as pool:
+            out = own() + [*pool.map(one, mods)]
         try:
             degrees = (self.turn or rotate.ask)('display.turn', {}, timeout=15)['degrees']
         except (AppError, KeyError, TypeError):
@@ -2838,6 +3175,109 @@ class Settings:
 
 
 settings = Settings()
+
+
+# ---- the Pi's own connection to Kyle (0.25): commands without the page. Kyle's /screen/events?part=base sends each command
+# as it's made; whatever the page also takes goes to whichever asks first, once. So a Pi with no screen, or whose browser
+# is stuck or restarting, still does what its owner's AI and the website ask.
+
+class NoPage:
+    """Stands in for the page when there's none: nothing to cover, reload or draw on."""
+    run, upload, module_picture = Page.run, Page.upload, Page.module_picture
+    dead = True
+
+    def call(self, *a, **k):
+        return None
+
+    def cover(self, on):
+        pass
+
+    def zone_check(self, zone):
+        pass
+
+
+class Base:
+    QUIET = 70   # s: Kyle sends something every 25 s; this long without is a dead line
+
+    def __init__(self, cookie=None, opener=None, ack=None, sleep=time.sleep):
+        self.cookie, self.opener = cookie or current_cookie, opener or urllib.request.urlopen
+        self.ack, self.sleep = ack or (lambda body: as_screen('/screen/ack', body)), sleep
+        self.told = None
+
+    def take(self, c):
+        """One command: run, then its answer to Kyle, once."""
+        done = threading.Event()
+
+        def reply(r):
+            if done.is_set():
+                return
+            done.set()
+            body = {'v': 1, 'type': 'ack', 'id': c['id'], 'status': 'done' if r.get('status') == 'done' else 'failed'}
+            if body['status'] == 'failed':
+                body['error'] = str(r.get('error') or 'It failed on the Pi.')[:300]
+            elif r.get('result', r.get('value')) is not None:
+                body['result'] = r.get('result', r.get('value'))
+            for wait in (1, 3, 0):
+                status, _ = self.ack(body)
+                if (status and status < 500 and status != 429) or not wait:
+                    return
+                self.sleep(wait)
+        page = apps.page if apps.page and not apps.page.dead else NoPage()
+        try:
+            page.run(c, 'base', reply)
+        except Exception as e:
+            log('base:', c.get('module'), c.get('action'), 'failed:', type(e).__name__)
+        reply({'status': 'failed'})   # it never answered: nothing, when it has
+
+    def listen(self, secret):
+        """One connection, until it ends. Raises when it can't be made or goes quiet."""
+        req = urllib.request.Request(SERVER + '/screen/events?part=base', headers={'Cookie': f'{COOKIE}={secret}', 'Accept': 'text/event-stream', 'Cache-Control': 'no-store'})
+        with self.opener(req, timeout=self.QUIET) as r:
+            self.say('connected')
+            event, data = None, []
+            for raw in r:
+                line = raw.decode('utf-8', 'replace').rstrip('\r\n')
+                if not line:
+                    if event == 'command' and data:
+                        self.heard('\n'.join(data))
+                    event, data = None, []
+                elif line.startswith('event:'):
+                    event = line[6:].strip()
+                elif line.startswith('data:'):
+                    data.append(line[5:].lstrip())
+
+    def heard(self, text):
+        try:
+            c = json.loads(text)
+            assert isinstance(c['id'], str) and isinstance(c['module'], str)
+        except Exception:
+            log('base: a command that can\'t be read')
+            return
+        threading.Thread(target=self.take, args=(c,), daemon=True).start()
+
+    def say(self, state):
+        if state != self.told:
+            self.told = state
+            log('base:', state)
+
+    def run(self):
+        wait = 1
+        while True:
+            secret, began = self.cookie(), time.monotonic()
+            try:
+                if secret:
+                    self.listen(secret)
+            except urllib.error.HTTPError as e:
+                # 401: Kyle doesn't know this Pi (removed there, or not paired yet). The page gets a new cookie, or nothing changes.
+                self.say(f'Kyle answered {e.code}')
+            except Exception as e:
+                self.say(f'no connection ({type(e).__name__})')
+            # Kyle ends a connection every few minutes by design: straight back. Otherwise slower each time, up to a minute.
+            wait = 1 if time.monotonic() - began > 30 else min(60, wait * 2)
+            self.sleep(wait + random.random())
+
+
+base = Base()
 
 
 def set_zone(zone, ask=None):
@@ -2870,10 +3310,12 @@ def main():
     page, quiet_since, retried, erroring, astray = None, None, 0, None, None
     threading.Thread(target=cec_keys, args=(lambda: apps.page,), daemon=True).start()
     threading.Thread(target=watch_hardware, daemon=True).start()
-    threading.Thread(target=modules.forever, kwargs={'on_change': lambda: declare_streams(force=True)}, daemon=True).start()
+    threading.Thread(target=mic.watch, daemon=True).start()
+    threading.Thread(target=modules.forever, daemon=True).start()
     threading.Thread(target=module_items, daemon=True).start()
     threading.Thread(target=status_view.run, daemon=True).start()
     threading.Thread(target=watch_tools, daemon=True).start()
+    threading.Thread(target=base.run, daemon=True).start()
     threading.Thread(target=watch_hardware_id, daemon=True).start()
     threading.Thread(target=notices.run, daemon=True).start()
     while True:
@@ -2896,7 +3338,8 @@ def main():
             r = page.call('Runtime.evaluate', {'expression': 'location.href', 'returnByValue': True}, timeout=CHECK_EVERY)
             href = r.get('result', {}).get('result', {}).get('value') if r else None
             on_error = isinstance(href, str) and href.startswith('chrome-error:')
-            erroring = (erroring or time.time()) if on_error else None
+            waiting = on_error or page_kind(href) == 'starting'
+            erroring = (erroring or time.time()) if waiting else None
             # Somewhere that's neither the screen nor the Wi-Fi page (it has no bridge there): back to the screen.
             astray = (astray or time.time()) if isinstance(href, str) and not on_error and not page_kind(href) else None
             if astray and time.time() - astray > STRAY_AFTER:
@@ -2905,17 +3348,14 @@ def main():
                 page.go(SCREEN_URL)
             if isinstance(href, str) and page_kind(href) == 'screen':
                 mark_online()
-            wait = offline_after() if on_error else None
-            if on_error and time.time() - erroring > wait and os.path.exists(WIFI_PAGE):
-                # Still no Kyle: the Pi's own Wi-Fi page, which goes back to the screen itself once Kyle answers.
-                log('Kyle unreachable for', wait, 's; showing the Wi-Fi page')
-                erroring = None
-                page.go(wifi_page_url(offline=True, first=first_start()))
-            elif on_error and time.time() - retried > RETRY_EVERY:
-                # Chromium's error page: no network yet at boot, or the server down. Open the screen again.
+            # No network yet at boot, or the server down.
+            to = while_waiting(on_error, time.time() - erroring, time.time() - retried, wifi.online) if waiting else None
+            if to == SCREEN_URL:
                 retried = time.time()
-                log('On the error page; opening the screen again')
-                page.call('Page.navigate', {'url': SCREEN_URL})
+                log('Opening the screen')
+                page.call('Page.navigate', {'url': to})
+            elif to:
+                page.go(to)
             if r is None:
                 quiet_since = quiet_since or time.time()
                 if time.time() - quiet_since > HUNG_AFTER:
@@ -2931,30 +3371,31 @@ def main():
             page = None
             time.sleep(3)
             continue
-        time.sleep(CHECK_EVERY)
+        time.sleep(1 if erroring else CHECK_EVERY)
 
 
-def feed_tokens(hw=None):
-    """The feeds' user-agent tokens (kyle-kiosk): sense always; mic and camera when the Pi has them and their feed;
+def feed_tokens(camera=None):
+    """The feeds' user-agent tokens (kyle-kiosk): sense always; the mic when its feed is installed (whether there's a mic is in
+    the modules message, 0.26, so one that comes or goes never restarts the screen); the camera when the Pi has one;
     publish (0.10) when the publisher is installed."""
-    hw = hw if hw is not None else hardware()
+    camera = camera if camera is not None else bool(CAMERA_FILE or camera_device())
     ok = feeds_installed()
-    return [t for t, has in (('mic', ok and hw['mic']), ('camera', ok and hw['camera']), ('sense', True), ('publish', publish_installed())) if has]
+    return [t for t, has in (('mic', ok), ('camera', ok and camera), ('sense', True), ('publish', publish_installed())) if has]
 
 
 def watch_hardware(every=30):
-    """A webcam or mic plugged in or out: the kiosk starts again (between sessions) so Kyle hears what it has now."""
+    """A webcam plugged in or out: the kiosk starts again (between sessions) so Kyle hears what it has now."""
     seen = feed_tokens()
     while True:
         time.sleep(every)
         now = feed_tokens()
         if now != seen and mic.session is None and camera.session is None:
             seen = now
-            restart_kiosk('its mic or camera changed: ' + ', '.join(now))
+            restart_kiosk('its camera changed: ' + ', '.join(now))
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--tokens']:
-        print('; '.join(feed_tokens()))
+    if sys.argv[1:] == ['--tokens']:  # the first is what people use it with
+        print('; '.join(['touch' if touchscreen() else 'remote'] + feed_tokens()))
         sys.exit(0)
     main()

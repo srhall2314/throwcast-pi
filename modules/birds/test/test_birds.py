@@ -1,11 +1,11 @@
 """Tests for the bird listener: what counts as heard, the screen's card, the log, the mic's choice and resampling, and
 the module's socket answers. No mic and no model needed. Run: python3 -m unittest discover -s modules/birds/test"""
-import datetime, json, os, shutil, sys, tempfile, time, unittest
+import datetime, json, os, shutil, socket, struct, sys, tempfile, time, types, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, '..'), os.path.join(HERE, '..', '..', '..', 'pi')]
 import numpy as np
-import birds as B, device_module as dm, main as M, mic as K
+import birds as B, device_module as dm, device_registry as dr, main as M, mic as K
 
 dm.log = lambda *a: None
 WREN = ('Thryothorus ludovicianus', 'Carolina Wren')
@@ -131,8 +131,8 @@ class Settings(Base):
 
     def test_good_bad_and_missing(self):
         self.assertEqual(B.settings(os.path.join(self.dir, 'none')), (B.DEFAULTS, []))
-        c, wrong = self.write('{"lat": 40.0, "lon": -75.2, "min_score": 7, "mic": "a b", "x": 1}')
-        self.assertEqual((c['lat'], c['min_score'], c['mic'], len(wrong)), (40.0, 0.5, None, 3))
+        c, wrong = self.write('{"lat": 40.0, "lon": -75.2, "min_score": 7, "mic": "USB", "gain": 60, "x": 1}')
+        self.assertEqual((c['lat'], c['min_score'], len(wrong)), (40.0, 0.5, 2))
         c, wrong = self.write('{"lat": 40.0}')
         self.assertEqual((c['lat'], len(wrong)), (None, 1))
         self.assertEqual(len(self.write('{')[1]), 1)
@@ -142,21 +142,6 @@ class Settings(Base):
 
 
 class MicTest(Base):
-    def card(self, n, name, rates, usb=True):
-        d = os.path.join(self.dir, f'card{n}')
-        os.makedirs(os.path.join(d, 'pcm0c'))
-        for f, text in (('id', name + '\n'), ('stream0', f'Capture:\n    Rates: {rates}\n')) + ((('usbid', 'x'),) if usb else ()):
-            with open(os.path.join(d, f), 'w') as h:
-                h.write(text)
-
-    def test_passes_over_the_remotes_voice_mic(self):
-        self.card(0, 'Device', '16000')
-        self.assertIsNone(K.find(asound=self.dir))
-        self.card(3, 'HIDMediak', '44100, 48000')
-        self.assertEqual(K.find(asound=self.dir), 'HIDMediak')
-        self.assertEqual(K.find('Device', self.dir), 'Device')
-        self.assertIsNone(K.find('Gone', self.dir))
-
     def test_resampling_keeps_song_and_drops_what_would_alias(self):
         t = np.arange(3 * K.RATE) / K.RATE
         for hz, lo, hi in ((1000, 0.68, 0.73), (8000, 0.68, 0.73), (13000, 0.65, 0.75), (19000, 0, 0.01)):
@@ -173,6 +158,64 @@ class MicTest(Base):
         self.assertEqual((len(x), n), (100, 200))
         self.assertIsNone(m.latest(100, after=300)[0])
         self.assertGreater(m.clipped_at, 0)
+
+
+class SharedMicTest(unittest.TestCase):
+    """The Pi's mic service, played by a socket here (the real one is in remote/test)."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.path, self.asked = os.path.join(self.dir, 'mic.sock'), []
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(self.path)
+        self.server.listen(4)
+        self.addCleanup(self.server.close)
+        self.at = {'ready': True, 'socket': self.path}
+        self.mic = K.Mic(lambda: self.at, log=lambda *a: None)
+        self.addCleanup(self.mic.stop)
+
+    def take(self):
+        conn = self.server.accept()[0]
+        self.addCleanup(conn.close)
+        self.asked.append(conn.makefile('rb').readline())
+        return conn
+
+    def say(self, conn, kind, body):
+        body = body if isinstance(body, bytes) else json.dumps(body).encode()
+        conn.sendall(struct.pack('>BI', kind, len(body)) + body)
+
+    def until(self, check):
+        end = time.monotonic() + 5
+        while not check() and time.monotonic() < end:
+            time.sleep(.01)
+        self.assertTrue(check())
+
+    def test_listens_and_says_which_mic(self):
+        self.mic.start()
+        c = self.take()
+        self.assertEqual(json.loads(self.asked[0]), {'op': 'listen'})
+        self.say(c, K.JSON, {'mic': 'remote', 'name': 'porch', 'error': None, 'hz': 44100})
+        self.say(c, K.SOUND, np.full(4800, 16384, dtype=np.int16).tobytes())
+        self.until(lambda: self.mic.total == 4800)
+        self.assertEqual((self.mic.source, self.mic.hz, self.mic.error, self.mic.peak), ('remote', 44100, None, .5))
+        self.say(c, K.JSON, {'mic': 'remote', 'name': 'porch', 'error': 'not answering', 'hz': None})
+        self.until(lambda: self.mic.error == 'not answering')
+
+    def test_no_mic_then_the_registry_says_there_is(self):
+        at, self.at = self.at, {'ready': False, 'socket': self.path}
+        self.mic.start()
+        self.until(lambda: self.mic.error == 'no mic')
+        self.at = at
+        self.mic.changed()
+        self.server.settimeout(5)
+        self.take()
+
+    def test_a_restart_of_the_service_is_picked_up(self):
+        self.mic.start()
+        self.take().shutdown(socket.SHUT_RDWR)
+        self.server.settimeout(5)
+        self.take()
 
 
 class RuntimeTest(unittest.TestCase):
@@ -277,11 +320,28 @@ class FakeEngine:
         return [(*WREN, 0.93)]
 
 
+class Shared(dm.Shared):
+    """A module's side of a real registry, without the sockets. down: nobody answers."""
+    down = False
+
+    def __init__(self, reg, name):
+        super().__init__(types.SimpleNamespace(name=name))
+        self.reg, self.user = reg, 'dm-' + name
+
+    def _ask(self, op, **a):
+        if self.down:
+            raise dm.IPCError('unavailable', 'registry.sock can\'t be reached.')
+        return self.reg.handle({'op': op, **a}, [], self.user)['value']
+
+
 class ModuleTest(Base):
-    def module(self, engine=None):
+    def module(self, engine=None, shared=None):
         os.environ['DEVICE_MODULE_STATE'] = self.dir
-        self.addCleanup(os.environ.pop, 'DEVICE_MODULE_STATE')
-        return M.main(m=dm.Module(folder=os.path.join(HERE, '..')), mic=K.Mic(), engine=engine or FakeEngine())
+        self.addCleanup(os.environ.pop, 'DEVICE_MODULE_STATE', None)
+        m = dm.Module(folder=os.path.join(HERE, '..'))
+        if shared:
+            m.shared = shared
+        return M.main(m=m, mic=K.Mic(), engine=engine or FakeEngine())
 
     def ask(self, m, **msg):
         return m.handle(msg, [], 'root')
@@ -300,6 +360,13 @@ class ModuleTest(Base):
         self.assertEqual(self.ask(m, op='run', action='heard', args={'day': '../x'})['code'], 'bad_args')
         s = self.ask(m, op='run', action='status')['value']
         self.assertIn('No location', ' '.join(s['notes']))
+
+    def test_no_mic_points_to_a_remote(self):
+        m, _, mic, listener = self.module()
+        listener.state, mic.error = 'listening', 'no mic'
+        s = self.ask(m, op='run', action='status')['value']
+        self.assertEqual(s['state'], 'no mic')
+        self.assertIn('sense.mic', ' '.join(s['notes']))
 
     def test_stop_writes_the_visit(self):
         m, birds, mic, listener = self.module()
@@ -395,6 +462,80 @@ class ModuleTest(Base):
         self.assertEqual(self.ask(m, op='run', action='place', args={'lat': 40, 'lon': -75})['code'], 'failed')
         with open(path) as f:
             self.assertEqual(f.read(), '{broken')
+
+    # the shared place, against a real registry
+
+    def registry(self, birds='kyle'):
+        by = {'birds': birds, 'hue': 'kyle'}
+        reg = dr.Registry(os.path.join(self.dir, 'registry'), signed=lambda n: {'by': by.get(n, 'none')}, log=lambda *a: None)
+        return reg, Shared(reg, 'birds')
+
+    def kept(self):
+        with open(os.path.join(self.dir, 'config.json')) as f:
+            return json.load(f)
+
+    def test_the_place_it_has_is_shared_at_its_start(self):
+        with open(os.path.join(self.dir, 'config.json'), 'w') as f:
+            json.dump({'lat': 40.0, 'lon': -75.2, 'gain': 40}, f)
+        reg, shared = self.registry()
+        self.module(shared=shared)
+        self.assertEqual(Shared(reg, 'hue').get('tc.birds/place'), {'lat': 40.0, 'lon': -75.2})
+        self.assertEqual(Shared(reg, 'lamp').get('tc.birds/place'), {'lat': 40.0, 'lon': -75.2})   # not a signed module
+
+    def test_a_place_in_config_json_by_hand_is_shared_rounded(self):
+        with open(os.path.join(self.dir, 'config.json'), 'w') as f:
+            json.dump({'lat': 40.0412, 'lon': -75.1634}, f)
+        _, shared = self.registry()
+        self.module(shared=shared)
+        self.assertEqual(shared.get('place'), {'lat': 40.0, 'lon': -75.2})
+
+    def test_birds_place_changes_the_shared_one_too(self):
+        reg, shared = self.registry()
+        m, *_ = self.module(shared=shared)
+        self.assertIsNone(shared.get('place'))
+        self.ask(m, op='run', action='place', args={'lat': 40.04, 'lon': -75.16})
+        self.assertEqual(Shared(reg, 'hue').get('tc.birds/place'), {'lat': 40.0, 'lon': -75.2})
+
+    def test_an_ai_changes_or_deletes_the_shared_one_and_birds_follows(self):
+        reg, shared = self.registry()
+        m, birds, _, listener = self.module(shared=shared)
+        self.ask(m, op='run', action='place', args={'lat': 40, 'lon': -75.2})
+        ai = lambda op, **a: reg.handle({'op': op, 'name': 'tc.birds/place', **a}, [], 'kyle-helper')
+        ai('ai.write', value={'lat': 51.5, 'lon': -0.1}, checked=True)
+        shared.changed(['tc.birds/place'])
+        self.assertEqual((listener.engine.at, birds.c['lat'], self.kept()['lat']), ((51.5, -0.1), 51.5, 51.5))
+        ai('ai.delete')
+        shared.changed(['tc.birds/place'])
+        self.assertEqual((listener.engine.at, birds.c['lat'], self.kept()['lat']), ((None, None), None, None))
+        self.assertFalse(self.ask(m, op='run', action='status')['value']['location_set'])
+        self.module(shared=Shared(reg, 'birds'))   # a restart doesn't bring it back
+        self.assertIsNone(shared.get('place'))
+
+    def test_what_the_pi_asks_before_an_ai_changes_it(self):
+        _, shared = self.registry()
+        m, *_ = self.module(shared=shared)
+        check = lambda v: self.ask(m, op='shared.check', name='tc.birds/place', value=v)
+        self.assertTrue(check({'lat': 51.5, 'lon': -0.1})['ok'])
+        for v in ({'lat': 51.5074, 'lon': -0.1}, {'lat': 91, 'lon': 0}, {'lat': 51.5}, {'lat': True, 'lon': 0}, {'lat': 51.5, 'lon': 0, 'street': 'x'},
+                  {'lat': float('nan'), 'lon': 0}, 'here'):
+            self.assertFalse(check(v)['ok'], v)
+
+    def test_birds_works_with_the_registry_down_and_shares_later(self):
+        reg, shared = self.registry()
+        shared.down = True
+        m, *_ = self.module(shared=shared)
+        self.assertEqual(self.ask(m, op='run', action='place', args={'lat': 40, 'lon': -75.2})['value']['lat'], 40.0)
+        self.assertEqual(self.kept()['lat'], 40.0)
+        shared.down = False
+        self.ask(m, op='run', action='status')
+        self.assertEqual(shared.get('place'), {'lat': 40.0, 'lon': -75.2})
+
+    def test_a_copy_that_isnt_signed_shares_under_its_own_name(self):
+        reg, shared = self.registry(birds='none')
+        m, *_ = self.module(shared=shared)
+        self.ask(m, op='run', action='place', args={'lat': 40, 'lon': -75.2})
+        self.assertIsNone(Shared(reg, 'hue').get('tc.birds/place'))
+        self.assertEqual(Shared(reg, 'hue').get('birds/place'), {'lat': 40.0, 'lon': -75.2})
 
 
 if __name__ == '__main__':

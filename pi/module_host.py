@@ -16,13 +16,11 @@ import device_module as dm
 
 RUN_DIR = os.environ.get('DEVICE_MODULES_RUN', '/run/device-modules')
 STATE_DIR = os.environ.get('DEVICE_MODULES_STATE', '/var/lib/device-modules')
-OFFICIAL = os.environ.get('DEVICE_MODULES_OFFICIAL', '/var/lib/kyle-pi/modules-official.json')  # kyle-update writes it
+REGISTRY = os.environ.get('DEVICE_REGISTRY_SOCKET', '/run/device-registry/registry.sock')
 USB_SYSFS = os.environ.get('DEVICE_USB_SYSFS', '/sys/bus/usb/devices')
 GONE_AFTER = 30      # s: hardware gone this long (and the module not busy): stopped
 RETRY_START = 60     # s: a module that didn't come up is asked again after this
-MAX_TOOLS = 32
 UNCLAIMED_EVERY = 600  # s: new hardware asks kyle-update (our signed modules) at most this often
-MAX_STREAMS = 16
 MAX_FILE = 50 * 1024 * 1024  # what Kyle sends a device (protocol section 17)
 ROWS_EVERY = 60       # s: modules' rows go to Kyle at most this often
 ROWS_WAIT = 600      # s: after no board is chosen, or Kyle is out of reach or full, before asking again
@@ -87,6 +85,21 @@ def tool_ok(name, t):
         and dm.NAME.match(t['name'].split('.', 1)[1] or '-') is not None
 
 
+def own_tools(name, hello):
+    return [t for t in (hello or {}).get('tools') or [] if tool_ok(name, t)][:dm.TOOLS_MAX]
+
+
+def read_known(path):
+    """{module: its actions as it last declared them}, from the file Host.remember keeps. Unreadable: none."""
+    try:
+        with open(path) as f:
+            o = json.load(f)
+    except (OSError, TypeError, ValueError):
+        return {}
+    known = {n: own_tools(n, {'tools': t}) for n, t in o.items() if isinstance(t, list)} if isinstance(o, dict) else {}
+    return {n: t for n, t in known.items() if t}
+
+
 def stream_ok(name, s):
     return isinstance(s, dict) and isinstance(s.get('name'), str) and dm.NAME.match(s['name']) is not None
 
@@ -101,6 +114,7 @@ class Running:
         self.started_at = 0.0
         self.gone_since = None
         self.up = False
+        self.setup = None  # what kyle-pi-root last said when it was asked to start it: started, installing or files_failed
 
     @property
     def socket(self):
@@ -108,9 +122,10 @@ class Running:
 
 
 class Host:
-    def __init__(self, ask, log=print, modules_dir=None, call=None, ids=None, notices=None, save_rows=None):
+    def __init__(self, ask, log=print, modules_dir=None, call=None, ids=None, notices=None, save_rows=None, known=None):
         """ask(op, args): the root service (kyle-pi-root). notices: the helper's Inbox queue (add(id, event, notice)).
-        save_rows(module, rows): (HTTP status, Kyle's answer) for a module's rows."""
+        save_rows(module, rows): (HTTP status, Kyle's answer) for a module's rows. known: the file that keeps each
+        module's actions as it last declared them, so they can still be read while its hardware is off (0.28)."""
         self.ask, self.log = ask, log
         self.dir = modules_dir or dm.MODULES_DIR
         self.call = call or dm.call
@@ -118,13 +133,16 @@ class Host:
         self.notices = notices
         self.save_rows, self.rows_at = save_rows, {}  # name -> when its rows may next go
         self.mods = {}          # name -> Running
+        self.known_path, self.known = known, read_known(known)  # name -> its actions as it last declared them
         self.bad = {}           # name -> why its manifest isn't loaded (logged once)
         self.lock = threading.Lock()
         self.changes = 0        # counts up when tools or streams change
         self.reloaded = 'unset'
         self.on_unclaimed = None  # fn(): new USB hardware no module here claims (the helper starts kyle-update)
         self.seen_ids, self.unclaimed_at = None, 0.0
-        self.scanned = False    # the folder has been read once: before that, versions() knows nothing
+        self.scanned = False    # the folder has been read once: before that, entries() knows nothing
+        self.checked = {}       # name -> (its manifest, who signed it), until it has started once
+        self.shares, self.seq, self.registry_run = {}, 0, None
 
     # -- what the helper asks
 
@@ -132,14 +150,34 @@ class Host:
         with self.lock:
             return {n for n, r in self.mods.items() if r.up}
 
+    def has(self, name):
+        """Is it on this Pi, running or not?"""
+        with self.lock:
+            return name in self.mods
+
     def tools(self):
         out = []
         with self.lock:
             for n in sorted(self.mods):
                 r = self.mods[n]
                 if r.up and r.hello:
-                    out += [t for t in r.hello.get('tools') or [] if tool_ok(n, t)]
-        return out[:MAX_TOOLS]
+                    out += own_tools(n, r.hello)
+        return out
+
+    def remember(self):
+        """Keep each running module's actions, and drop those of a module that's gone. On disk only when they change."""
+        with self.lock:
+            live = {n: own_tools(n, r.hello) for n, r in self.mods.items() if r.up}
+            known = {n: live.get(n) or self.known.get(n) for n in self.mods}
+            known = {n: t for n, t in known.items() if t}
+            if known == self.known:
+                return
+            self.known = known
+        if self.known_path:
+            try:
+                dm.private_write(self.known_path, json.dumps(known))
+            except OSError as e:
+                self.log('modules: their actions not saved:', e)
 
     def streams(self):
         out = []
@@ -147,42 +185,150 @@ class Host:
             for n in sorted(self.mods):
                 r = self.mods[n]
                 if r.up and r.hello:
-                    out += [s for s in r.hello.get('streams') or [] if stream_ok(n, s)]
-        return out[:MAX_STREAMS]
+                    out += [s for s in r.hello.get('streams') or [] if stream_ok(n, s)][:dm.STREAMS_MAX]
+        return out
 
-    def versions(self):
-        """The modules on this Pi, for the declarations: [{name, version}] (protocol 1.1), with each one's own title, about
-        and instructions where its manifest has them (1.2), and whether it's running (1.3). One whose hardware is off or
-        unplugged is still here, not running; one taken off the Pi isn't listed."""
+    @staticmethod
+    def why(r):
+        """Why a module isn't running (protocol 1.9): off (its hardware is off or unplugged), setting_up (its packages and
+        files are being fetched) or download_failed (a file didn't come or wasn't the right one: tried again within the
+        hour, or when the Pi starts). None: this Pi can't tell, like a program that was just started."""
+        if r.up or r.gone_since:
+            return 'off'
+        return {'installing': 'setting_up', 'files_failed': 'download_failed'}.get(r.setup)
+
+    def entries(self, shares=None):
+        """The modules on this Pi, for the modules message (protocol 1.6): each with its version and own words, whether
+        it's running, who signed it (which this Pi says, never the module), its settings, what it shares (shares: from
+        shared_items), its tools, and while it runs its streams. One whose hardware is off or unplugged is still here, not
+        running, with the tools it last had, so an AI can plan with them (0.28); one taken off the Pi isn't listed."""
         def entry(n, m):
             # A title that only repeats the name (none in the manifest) isn't sent.
             words = {k: m[k] for k in ('title', 'about', 'instructions') if m.get(k) and not (k == 'title' and m[k] == n)}
             r = self.mods[n]
             rows = (r.hello or {}).get('rows')
-            return {'name': n, 'version': m['version'], **words, **({'rows': rows} if isinstance(rows, dict) else {})}
+            who = self.signed(n, m)
+            up = r.up and r.hello or {}
+            tools = own_tools(n, up)
+            # Running with no tools where it had some: its program is up, and the thing itself isn't answering (available).
+            running = r.up and bool(tools or not self.known.get(n))
+            why = None if running else self.why(r)
+            return {'name': n, 'version': m['version'], **words, 'running': running, **({'why': why} if why else {}), 'signed': who['by'],
+                    **({'maker': m['author']} if m['author'] else {}), **({'rows': rows} if isinstance(rows, dict) else {}),
+                    'tools': tools or self.known.get(n) or [],
+                    'streams': [s for s in up.get('streams') or [] if stream_ok(n, s)][:dm.STREAMS_MAX],
+                    'settings': m['settings'], 'shares': (shares or {}).get(n, [])}
         with self.lock:
-            return [{**entry(n, r.manifest), 'running': r.up} for n, r in sorted(self.mods.items())]
+            return [entry(n, r.manifest) for n, r in sorted(self.mods.items())]
 
-    def official(self):
+    def signed(self, name, manifest):
+        """Who signed it: as its unit found when it last started, or, before a first start, as its folder is now."""
+        who = dm.signed_as(name)
+        if who is None:
+            # Read through once for each manifest: a folder can hold a lot.
+            key = json.dumps(manifest, sort_keys=True)
+            if self.checked.get(name, ('',))[0] != key:
+                self.checked[name] = (key, dm.check_signed(name, self.dir))
+            who = self.checked[name][1]
+        return who
+
+    # -- the registry (device_registry.py): the owner's AI reads and changes items here, and modules hear of changes
+
+    def ask_registry(self, op, **a):
         try:
-            with open(OFFICIAL) as f:
-                o = json.load(f)
-            return o if isinstance(o, dict) else {}
-        except (OSError, ValueError):
-            return {}
+            r = self.call(REGISTRY, {'op': op, **a}, timeout=10)
+        except dm.IPCError:
+            raise dm.ToolError('unavailable', 'The Pi\'s shared items can\'t be reached now. Try again in a moment.')
+        if not r.get('ok'):
+            raise dm.ToolError(r.get('code') or 'failed', r.get('error') or 'It failed on the Pi.')
+        return r.get('value')
+
+    def shared(self, action, a):
+        """shared.read, shared.write and shared.delete, from the owner's AI. A secret's value never comes this far."""
+        name = a.get('name')
+        if action == 'read':
+            if name:
+                i = self.ask_registry('ai.read', name=name)
+                i.pop('check', None)
+                return i
+            items = self.ask_registry('ai.list')
+            out = {'items': items}
+            # An answer is up to 16 KB: past that, names and levels only.
+            return out if len(json.dumps(out)) < dm.MAX_ANSWER else \
+                {'items': [{k: i[k] for k in ('name', 'level') if k in i} for i in items], 'note': 'Too many to describe here. Read one by its name for the rest.'}
+        if not name:
+            raise dm.ToolError('bad_args', 'name is an item\'s full name, as shared.read lists it.')
+        if action == 'delete':
+            return self.ask_registry('ai.delete', name=name)
+        if action != 'write':
+            raise dm.ToolError('unknown', f'There\'s no shared.{action}.')
+        i = self.ask_registry('ai.read', name=name)
+        rev = a.get('rev') if a.get('rev') is not None else i['rev']
+        if i['check']:
+            with self.lock:
+                r = self.mods.get(i['module'])
+            if not r or not r.up:
+                raise dm.ToolError('unavailable', f'{i["module"]} checks what\'s saved here, and it isn\'t running. Nothing was changed.')
+            try:
+                ok = self.call(r.socket, {'op': 'shared.check', 'name': name, 'value': a.get('value')}, timeout=30)
+            except dm.IPCError:
+                raise dm.ToolError('unavailable', f'{i["module"]} checks what\'s saved here, and it didn\'t answer. Nothing was changed.')
+            if not ok.get('ok'):
+                raise dm.ToolError('refused', ok.get('error') or f'{i["module"]} refused that value.')
+        self.ask_registry('ai.write', name=name, value=a.get('value'), rev=rev, checked=True)
+        return {'saved': name}
+
+    def shared_items(self):
+        """What each module shares, for Kyle: {module: [{name, level, about, secret?}]}, never a value. The last answer stands
+        while the registry can't be reached."""
+        try:
+            items = self.ask_registry('ai.list')
+        except dm.ToolError:
+            return self.shares
+        out = {}
+        for i in items:
+            out.setdefault(i['module'], []).append({k: i[k] for k in ('name', 'level', 'about', 'secret') if i.get(k)})
+        # Items an unsigned copy left behind (or the signed one, before it) aren't the running module's.
+        mine = lambda n: ('tc.home/', dm.shared_prefix(n, self.signed(n, self.mods[n].manifest)['by']) + '/')
+        with self.lock:
+            self.shares = {n: [x for x in l if x['name'].startswith(mine(n))][:64] for n, l in out.items() if n in self.mods}
+        return self.shares
+
+    def relay_shared(self):
+        """Tell each running module that something it reads has changed: its name, which the module then reads again."""
+        try:
+            c = self.ask_registry('changes', since=self.seq, boot=self.registry_run)
+        except dm.ToolError:
+            return
+        with self.lock:
+            up = {n: r.socket for n, r in self.mods.items() if r.up}
+        # Another run of the registry has forgotten who was told: every module looks again.
+        tell = {n: [] for n in up} if c.get('again') else {n: names for n, names in c['tell'].items() if n in up}
+        for n, names in tell.items():
+            try:
+                self.call(up[n], {'op': 'shared.changed', 'names': names}, timeout=5)
+            except dm.IPCError:
+                pass
+        self.seq, self.registry_run = c['seq'], c['boot']
 
     def busy(self, name):
         with self.lock:
             r = self.mods.get(name)
             return bool(r and r.state and r.state.get('busy'))
 
-    def run(self, name, action, args, timeout=120, fetch=None):
+    def run(self, name, action, args, timeout=120, fetch=None, picture=None):
         """A device tool: its value, or dm.ToolError with the module's code and words. fetch gets the files Kyle sent
-        (take_files); without one a file argument is refused."""
+        (take_files); without one a file argument is refused. picture(base64) sends the answer's picture to Kyle (0.27) and
+        answers None, or why it couldn't; without one the picture is dropped."""
         with self.lock:
             r = self.mods.get(name)
+            here = r is not None and wanted(r.manifest, self.seen_ids or set())
+        if r and not r.up and not here:
+            raise dm.ToolError('offline', f'{name} is offline: its hardware is off or unplugged. Nothing was done. It works again once it\'s on and plugged in')
         if not r or not r.up:
-            raise dm.ToolError('unavailable', f'{name} isn\'t running on this Pi.')
+            why = {'setting_up': 'It\'s still downloading and setting up, which can take several minutes.',
+                   'download_failed': 'A file it needs didn\'t download. The Pi tries again within the hour, or when it restarts.'}.get(r and self.why(r))
+            raise dm.ToolError('unavailable', f'{name} isn\'t running on this Pi.' + (f' {why}' if why else ''))
         if any(is_file(v) for v in (args or {}).values()) and not fetch:
             raise dm.ToolError('unavailable', 'This Pi can\'t take files yet.')
         args, fds = take_files(args, fetch) if fetch else (args or {}, [])
@@ -195,7 +341,13 @@ class Host:
                 os.close(fd)
         if not a.get('ok'):
             raise dm.ToolError(a.get('code') or 'failed', a.get('error') or 'It failed on the Pi.')
-        return a.get('value')
+        value = a.get('value')
+        if picture and isinstance(a.get('image'), str):
+            # What was asked for is done by now, so a picture that didn't go is a note, not a failure.
+            problem = picture(a['image'])
+            if problem:
+                value = {**(value if isinstance(value, dict) else {'value': value}), 'picture_problem': problem}
+        return value
 
     def settings(self):
         """[(name, title, items)] for the running modules that have settings (module.json's settings)."""
@@ -290,7 +442,7 @@ class Host:
             with self.lock:
                 r = self.mods.get(n)
                 if r and r.manifest != m:
-                    r.manifest, r.hello, r.rev = m, None, None  # a changed manifest: ask hello again
+                    r.manifest, r.hello, r.rev, r.setup = m, None, None, None  # a changed manifest: ask hello again
                 if not r:
                     r = self.mods[n] = Running(m)
             if wanted(m, ids):
@@ -306,6 +458,7 @@ class Host:
             self.stop(self.mods[n])
             with self.lock:
                 self.mods.pop(n, None)
+        self.remember()
         self.scanned = True
         after = (json.dumps(self.tools(), sort_keys=True), json.dumps(self.streams(), sort_keys=True))
         if after != before:
@@ -326,11 +479,12 @@ class Host:
                 r.started_at = now
                 try:
                     v = self.ask('modules.start', {'name': r.name}) or {}
+                    r.setup = v.get('state')
                     self.log('modules:', r.name, r.manifest['version'], v.get('state') or 'asked to start')
                 except Exception as e:
                     self.log('modules:', r.name, 'start failed:', e)
             return
-        r.state = st
+        r.state, r.setup = st, None
         if not r.up or st.get('rev') != r.rev or r.hello is None:
             try:
                 h = self.call(r.socket, {'op': 'hello'}, timeout=10)
@@ -362,7 +516,7 @@ class Host:
                 self.log('modules:', r.name, 'stopped')
             except Exception as e:
                 self.log('modules:', r.name, 'stop failed:', e)
-        r.up, r.state, r.hello, r.rev, r.started_at = False, None, None, None, 0.0
+        r.up, r.state, r.hello, r.rev, r.started_at, r.setup = False, None, None, None, 0.0, None
 
     def relay(self):
         """Each running module's notices into the helper's Inbox queue (kept until Kyle has them), then off its outbox."""
@@ -429,6 +583,7 @@ class Host:
             try:
                 if self.tick() and on_change:
                     on_change()
+                self.relay_shared()
                 if n % 3 == 0:
                     self.relay()
                     self.relay_rows()

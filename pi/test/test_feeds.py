@@ -6,6 +6,7 @@ speech file and a photo standing in for the hardware: KYLE_TEST_SPEECH (a WAV) a
 face). Without them, those tests are skipped.
 """
 import importlib.machinery, importlib.util, json, os, sys, tempfile, threading, time, unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault('KYLE_PI_STATE', tempfile.mkdtemp())
@@ -66,23 +67,7 @@ def wait(cond, secs=60):
 
 class Devices(unittest.TestCase):
     def setUp(self):
-        os.environ.pop('KYLE_MIC_DEVICE', None)
         os.environ.pop('KYLE_CAMERA_DEVICE', None)
-
-    def test_mic_prefers_a_usb_card_that_records(self):
-        root = tempfile.mkdtemp()
-        os.makedirs(os.path.join(root, 'card0', 'pcm0p'))  # HDMI: plays only
-        os.makedirs(os.path.join(root, 'card1', 'pcm0c'))  # a HAT that records
-        os.makedirs(os.path.join(root, 'card2', 'pcm0c'))  # the C270
-        write(root, 'card2/usbid', '046d:0825')
-        self.assertEqual(h.mic_device(root), 'plughw:2,0')
-
-    def test_mic_none_and_override(self):
-        root = tempfile.mkdtemp()
-        os.makedirs(os.path.join(root, 'card0', 'pcm0p'))
-        self.assertIsNone(h.mic_device(root))
-        os.environ['KYLE_MIC_DEVICE'] = 'plughw:CARD=U0x46d0x825'
-        self.assertEqual(h.mic_device(root), 'plughw:CARD=U0x46d0x825')
 
     def test_camera_is_the_usb_capture_node(self):
         root = tempfile.mkdtemp()
@@ -96,14 +81,28 @@ class Devices(unittest.TestCase):
         os.remove(os.path.join(root, 'video0'))
         self.assertIsNone(h.camera_device(root))
 
+    def test_a_touchscreen_is_told_from_a_mouse(self):
+        def inputs(*devices):
+            d = tempfile.mkdtemp()
+            for i, (props, axes) in enumerate(devices):
+                os.makedirs(f'{d}/input{i}/capabilities')
+                for name, v in (('properties', props), ('capabilities/abs', axes)):
+                    with open(f'{d}/input{i}/{name}', 'w') as f:
+                        f.write(v + '\n')
+            return h.touchscreen(d)
+        self.assertFalse(inputs())
+        self.assertFalse(inputs(('0', '0'), ('5', '260800000000003')))  # a remote or a mouse, a laptop's touchpad
+        self.assertTrue(inputs(('0', '0'), ('2', '265800000000003')))   # a touchscreen
+        self.assertTrue(inputs(('2', '2658000 3')))                     # on a 32-bit kernel
+
     def test_tokens(self):
         real = h.feeds_installed
         try:
             h.feeds_installed = lambda: True
-            self.assertEqual(h.feed_tokens({'mic': True, 'camera': True}), ['mic', 'camera', 'sense'])
-            self.assertEqual(h.feed_tokens({'mic': False, 'camera': False}), ['sense'])
+            self.assertEqual(h.feed_tokens(True), ['mic', 'camera', 'sense'])
+            self.assertEqual(h.feed_tokens(False), ['mic', 'sense'])   # a mic may come later, with no reload
             h.feeds_installed = lambda: False
-            self.assertEqual(h.feed_tokens({'mic': True, 'camera': True}), ['sense'])
+            self.assertEqual(h.feed_tokens(True), ['sense'])
         finally:
             h.feeds_installed = real
 
@@ -271,19 +270,46 @@ class MicTest(unittest.TestCase):
 
 
 class MicWithout(unittest.TestCase):
-    def test_no_mic(self):
-        h.MIC_FILE = None
-        page = Page()
-        real = h.mic_device
-        try:
-            h.mic_device = lambda: None
-            m = h.Mic()
-            r = m.run('start', {'session': 'S'})
-            self.assertEqual(r['state'], 'unavailable')
-            self.assertIn('error', r)
-            self.assertEqual(page.pushed('__kyleMic')[0]['state'], 'unavailable')
-        finally:
-            h.mic_device = real
+    """A session on a Pi with no mic, or with a remote one it may not listen to."""
+
+    def setUp(self):
+        h.MIC_FILE, self.page, self.ok, self.opened = None, Page(), False, []
+        test = self
+
+        class Side:
+            def __init__(self, args, msg, ended):
+                self.args, self.msg, self.ended = args, msg, ended
+                test.opened.append(self)
+                threading.Timer(.05, msg, [{'ready': True}]).start()
+
+            def stop(self):
+                pass
+        for name, v in (('Sidecar', Side), ('feeds_installed', lambda: True)):
+            p = mock.patch.object(h, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(h.shared_mic, 'usable', lambda: self.ok)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_says_none_and_listens_once_there_is_one(self):
+        m = h.Mic()
+        self.assertEqual(m.run('start', {'session': 'S'}), {'state': 'none'})
+        m.look()
+        self.assertEqual((m.state, self.opened), ('none', []))
+        self.ok = True
+        m.look()
+        self.assertEqual(m.state, 'listening')
+        self.assertEqual(self.opened[0].args, ['mic', '--socket', h.shared_mic.path])
+        self.assertEqual([x['state'] for x in self.page.pushed('__kyleMic')], ['none', 'listening'])
+
+    def test_a_session_that_ended_doesnt_start_listening(self):
+        m = h.Mic()
+        m.run('start', {'session': 'S'})
+        m.run('stop', {})
+        self.ok = True
+        m.look()
+        self.assertEqual((m.state, self.opened), ('off', []))
 
 
 @unittest.skipUnless(PHOTO and have('cv2'), 'set KYLE_TEST_PHOTO and install OpenCV')

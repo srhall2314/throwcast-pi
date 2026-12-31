@@ -1,40 +1,16 @@
 """
-The mic: finds it, reads it with arecord, and hands over the latest few seconds at the model's rate. Sound stays in
-this memory and is overwritten; nothing here writes or sends it.
+The mic: the Pi's own service opens it and shares it (sense_mic.py on the Pi), whichever one its owner chose. The registry
+says where to connect (tc.sense/mic). This keeps the latest few seconds, at the model's rate. Sound stays in this memory
+and is overwritten; nothing here writes or sends it.
 """
-import glob, os, re, subprocess, threading, time
+import json, socket, struct, threading, time
 
 import numpy as np
 
 RATE = 48000
-
-
-def find(want=None, asound='/proc/asound'):
-    """The ALSA card to listen with, by name (numbers change between boots): the one asked for, else the first USB card
-    that records at 44.1 kHz or more. A remote control's 16 kHz voice mic can't hear most birdsong, so it's passed over."""
-    for card in sorted(glob.glob(os.path.join(asound, 'card[0-9]*')), key=lambda p: int(p.rsplit('card', 1)[1])):
-        try:
-            with open(os.path.join(card, 'id')) as f:
-                name = f.read().strip()
-        except OSError:
-            continue
-        if not glob.glob(os.path.join(card, 'pcm*c')):
-            continue
-        if want:
-            if name == want:
-                return name
-            continue
-        if not os.path.exists(os.path.join(card, 'usbid')):
-            continue
-        rates = []
-        for s in glob.glob(os.path.join(card, 'stream*')):
-            with open(s) as f:
-                capture = f.read().partition('Capture:')[2].partition('Playback:')[0]
-            for line in re.findall(r'Rates:(.*)', capture):
-                rates += [int(x) for x in re.findall(r'\d+', line)]
-        if rates and max(rates) >= 44100:
-            return name
-    return None
+JSON, SOUND = 0, 1
+# A mic with a broken cable sent one sample over and over (94% the same as the one before) while all else looked right.
+STUCK, STUCK_S = 0.9, 60
 
 
 def lowpass(taps=95, cut=1 / 6 * 0.94):
@@ -55,49 +31,96 @@ def to_32k(x):
 
 
 class Mic:
-    """Keeps the last `seconds` of sound, from a thread. latest(n) gives the newest n samples at 48 kHz, once each."""
+    """Keeps the last `seconds` of sound, from a thread. latest(n) gives the newest n samples at 48 kHz, once each.
+    where(): the value of tc.sense/mic, or None."""
 
-    def __init__(self, want=None, gain=None, seconds=6, log=print):
-        self.want, self.gain, self.log = want, gain, log
+    def __init__(self, where=lambda: None, seconds=6, log=print):
+        self.where, self.log = where, log
         self.buf = np.zeros(seconds * RATE, dtype=np.float32)
         self.total, self.lock = 0, threading.Lock()
-        self.card, self.error, self.peak, self.clipped_at = None, 'starting', 0.0, 0
-        self.proc, self.stopping = None, False
+        self.source, self.hz = None, None      # "pi" or "remote", and the most the mic itself records at, when known
+        self.error, self.peak, self.clipped_at = 'starting', 0.0, 0
+        self.stopping, self.news, self.sock = False, threading.Event(), None
+        self.fresh()
+
+    def fresh(self):
+        self.stuck, self.same, self.counted = False, 0, 0
 
     def start(self):
         threading.Thread(target=self.run, daemon=True).start()
 
     def stop(self):
         self.stopping = True
-        if self.proc:
-            self.proc.terminate()
+        self.news.set()
+        s = self.sock
+        if s:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def changed(self, v=None):
+        """tc.sense/mic changed: there may be a mic now."""
+        self.news.set()
 
     def run(self):
         while not self.stopping:
-            card = find(self.want)
-            if not card:
-                self.card, self.error = None, 'no mic'
-                time.sleep(5)
+            self.news.clear()
+            try:
+                at = self.where()
+            except Exception as e:   # the registry isn't up yet
+                at = None
+                self.log('mic: looking it up failed:', type(e).__name__)
+            if not at or not at.get('ready') or not isinstance(at.get('socket'), str):
+                self.source, self.error = None, 'no mic'
+                self.news.wait(15)
                 continue
-            self.record(card)
-            time.sleep(2)
+            self.listen(at['socket'])
+            if not self.stopping:
+                self.log('mic:', self.error)
+                time.sleep(2)
 
-    def record(self, card):
-        if self.gain is not None:
-            subprocess.run(['amixer', '-q', '-c', card, 'sset', 'Mic', f'{round(self.gain)}%', 'cap'], capture_output=True)
-        p = self.proc = subprocess.Popen(['arecord', '-q', '-D', f'plughw:CARD={card},DEV=0', '-f', 'S16_LE', '-r', str(RATE), '-c', '1',
-                                          '-t', 'raw', '--buffer-time=500000'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.card = card
-        while True:
-            b = p.stdout.read(RATE // 5 * 2)
-            if len(b) < 2:
-                break
-            self.add(np.frombuffer(b[:len(b) // 2 * 2], dtype=np.int16).astype(np.float32) / 32768)
-        why = p.stderr.read().decode(errors='replace').strip().splitlines()
-        p.wait()
-        self.error = (why[-1][:160] if why else 'the mic stopped')
-        if not self.stopping:
-            self.log('mic:', self.error)
+    def listen(self, path):
+        """Until the Pi's mic service ends it, or restarts."""
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                self.sock = s
+                s.connect(path)
+                s.sendall(b'{"op": "listen"}\n')
+                with s.makefile('rb') as f:
+                    while not self.stopping:
+                        head = f.read(5)
+                        if len(head) < 5:
+                            break
+                        kind, n = struct.unpack('>BI', head)
+                        if n > 1 << 20:
+                            raise ValueError('that isn\'t the mic')
+                        body = f.read(n)
+                        if kind == SOUND:
+                            self.add_bytes(body)
+                        elif kind == JSON:
+                            self.told(json.loads(body))
+            self.error = 'the Pi\'s mic service stopped'
+        except (OSError, ValueError, AttributeError) as e:
+            self.error = f'the Pi\'s mic can\'t be reached ({type(e).__name__})'
+        finally:
+            self.sock = None
+
+    def told(self, a):
+        """The mic's state: another mic, or what's wrong with this one."""
+        if a.get('mic') != self.source:
+            self.fresh()
+        self.source, self.hz = a.get('mic'), a.get('hz') if isinstance(a.get('hz'), int) else None
+        self.error = str(a.get('ended') or a.get('error') or '')[:160] or None
+
+    def add_bytes(self, b):
+        x = np.frombuffer(b[:len(b) // 2 * 2], dtype=np.int16)
+        self.same += int(np.count_nonzero(x[1:] == x[:-1]))
+        self.counted += max(len(x) - 1, 0)
+        if self.counted >= STUCK_S * RATE:
+            self.stuck = self.same > STUCK * self.counted
+            self.same = self.counted = 0
+        self.add(x.astype(np.float32) / 32768)
 
     def add(self, x):
         with self.lock:

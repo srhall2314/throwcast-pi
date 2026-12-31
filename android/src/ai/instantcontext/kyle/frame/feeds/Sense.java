@@ -18,7 +18,7 @@ import ai.instantcontext.kyle.frame.apps.AppError;
  * matters changed and at least every 60 s, as the Mac and the Pi do.
  *
  * Device streams (0.10), as Kyle Screens 0.6.1: at the session's start the screen
- * declares its streams (room, machine and, with a mic, waveform), then sends each reading as two stream items,
+ * tells Kyle its parts and their streams (ModulesMessage), then sends each reading as two stream items,
  * room and machine, in this device's own structure (live input kind "stream"). A Kyle that refuses the
  * declaration gets the old kind "sense" reading instead.
  * No Android here, so test.sh runs it on a desktop JVM.
@@ -37,7 +37,7 @@ final class Sense {
     }
     interface Device { JSONObject read(); }
     interface Post { int post(JSONObject input); }
-    /** Tells Kyle which streams this screen sends; false when Kyle won't take them (an older Kyle). */
+    /** Tells Kyle what this screen has, its streams with it; false when Kyle doesn't take it. */
     interface Declare { boolean declare(); }
     interface Log { void line(String text); }
     interface Clock { long millis(); void sleep(long ms) throws InterruptedException; }

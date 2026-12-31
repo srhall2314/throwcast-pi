@@ -1,12 +1,12 @@
 """Tests for the alarm clock: the schedule, routines, what the engine does over a night, the lights on a made-up bridge,
 the sound, and the tools as an AI calls them. No light, speaker or network. Run: python3 -m unittest discover -s modules/alarm/test"""
-import array, datetime, json, os, shutil, sys, tempfile, threading, time, unittest, wave
+import array, datetime, json, os, shutil, sys, tempfile, threading, time, types, unittest, wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, '..'), os.path.join(HERE, '..', '..', '..', 'pi')]
 os.environ['TZ'] = 'America/New_York'
 time.tzset()
-import device_module as dm, engine as E, hue as H, lamps as L, main as M, routine as R, schedule as SC, sound as S
+import device_module as dm, device_registry as dr, engine as E, hue as H, lamps as L, main as M, routine as R, schedule as SC, sound as S
 
 dm.log = lambda *a: None
 SOUNDS = {'soft', 'chime', 'alert', 'yellowstone dawn', 'english dawn'}
@@ -456,7 +456,31 @@ class Night(Base):
         self.assertEqual(self.e.face()['mode'], 'idle')
 
 
+CERT, KEY = 'c' * 64, 'KEY-0123456789'
+PAIRING = {'v': 1, 'ip': '192.168.1.5', 'key': KEY, 'cert': CERT, 'id': 'abc'}
+
+
+class Shared(dm.Shared):
+    """A module's side of a real registry, without the sockets. down: nobody answers."""
+    down = False
+
+    def __init__(self, reg, name):
+        super().__init__(types.SimpleNamespace(name=name))
+        self.reg, self.user = reg, 'dm-' + name
+
+    def _ask(self, op, **a):
+        if self.down:
+            raise dm.IPCError('unavailable', 'registry.sock can\'t be reached.')
+        return self.reg.handle({'op': op, **a}, [], self.user)['value']
+
+
 class Hue(Base):
+    def setUp(self):
+        super().setUp()
+        self.by = {'alarm': 'kyle', 'hue': 'kyle'}
+        self.reg = dr.Registry(self.path('registry'), signed=lambda n: {'by': self.by.get(n, 'none')}, log=quiet)
+        self.shared = Shared(self.reg, 'alarm')
+
     def test_a_light_is_only_named_by_its_id(self):
         for bad in ('../room/1', A + '/x', '', None, A.upper()[:-1] + 'G'):
             with self.assertRaises(H.HueError):
@@ -471,24 +495,121 @@ class Hue(Base):
                 raise a
             return a
         if saved:
-            dm.private_write(self.path('bridge.json'), json.dumps(saved))
-        return H.Bridge(self.path('bridge.json'), dm.private_write, ask=ask, find=find, sleep=lambda s: time.sleep(0.001)), calls
+            self.shared.set(H.ITEM, {**PAIRING, **saved})
+        return self.open(ask, find), calls
+
+    def open(self, ask=None, find=lambda: ['192.168.1.9'], shared=None, module='alarm'):
+        store = H.Pairing(shared or self.shared, self.path('bridge.json'), log=quiet)
+        return H.Bridge(store, module, ask=ask, find=find, sleep=lambda s: time.sleep(0.001))
+
+    def wait(self, done):
+        for _ in range(400):
+            if done():
+                return
+            time.sleep(0.005)
+        self.fail('It never happened.')
 
     def test_pairs_when_the_button_is_pressed(self):
         tries = []
         def answers(ip, method, path):
             if path == '/api':
                 tries.append(1)
-                return (200, [{'error': {'type': 101}}], 'cert') if len(tries) < 3 else (200, [{'success': {'username': 'KEY'}}], 'cert')
-            return 200, {'bridgeid': 'ABC'}, 'cert'
+                return (200, [{'error': {'type': 101}}], CERT) if len(tries) < 3 else (200, [{'success': {'username': KEY}}], CERT)
+            return 200, {'bridgeid': 'ABC'}, CERT
         b, _ = self.bridge(answers)
         b.pair()
-        for _ in range(200):
-            if b.paired:
-                break
-            time.sleep(0.005)
-        self.assertEqual(b.saved, {'ip': '192.168.1.9', 'key': 'KEY', 'cert': 'cert', 'id': 'abc'})
+        self.wait(lambda: b.paired)
+        self.assertEqual(b.saved, {**PAIRING, 'ip': '192.168.1.9'})
+        self.assertEqual(self.shared.get(H.ITEM), b.saved)
+        self.assertFalse(os.path.exists(self.path('bridge.json')))
+
+    def test_the_pairing_moves_to_the_registry_once(self):
+        old = {k: v for k, v in PAIRING.items() if k != 'v'}   # as alarm 0.1 kept it
+        dm.private_write(self.path('bridge.json'), json.dumps(old))
+        self.shared.down = True          # not yet: the file goes on working
+        self.assertEqual(self.open().saved, PAIRING)
+        self.assertTrue(os.path.exists(self.path('bridge.json')))
+        self.shared.down = False
+        b = self.open()
+        self.assertEqual((b.saved, self.shared.get(H.ITEM)), (PAIRING, PAIRING))
+        self.assertFalse(os.path.exists(self.path('bridge.json')))
+        self.assertEqual(self.open(shared=Shared(self.reg, 'hue'), module='hue').saved, PAIRING)
+        item = self.reg.handle({'op': 'ai.read', 'name': H.ITEM}, [], 'kyle-helper')['value']
+        self.assertTrue(item['secret'])
+        self.assertNotIn(KEY, json.dumps(item))
+
+    def test_a_pairing_with_another_bridge_stays_its_own(self):
+        self.shared.set(H.ITEM, {**PAIRING, 'id': 'other', 'key': 'OTHER-0123456789'})
+        dm.private_write(self.path('bridge.json'), json.dumps(PAIRING))
+        self.assertEqual(self.open().saved, PAIRING)
+        self.assertTrue(os.path.exists(self.path('bridge.json')))
+        self.assertEqual(self.shared.get(H.ITEM)['id'], 'other')
+
+    def test_a_copy_that_isnt_signed_keeps_its_own(self):
+        self.open()
+        self.shared.set(H.ITEM, PAIRING)
+        self.by['alarm'] = 'none'
+        b = self.open(lambda ip, method, path, *a, **k: (200, [{'success': {'username': 'MINE-0123456789'}}] if path == '/api' else {'bridgeid': 'abc'}, CERT))
+        self.assertFalse(b.paired)
+        self.assertTrue(b.try_pair('192.168.1.9'))
+        self.assertEqual(json.load(open(self.path('bridge.json')))['key'], 'MINE-0123456789')
         self.assertEqual(os.stat(self.path('bridge.json')).st_mode & 0o777, 0o600)
+        self.by['alarm'] = 'kyle'
+        self.assertEqual(self.shared.get(H.ITEM)['key'], KEY)
+
+    def test_the_registry_comes_up_late(self):
+        self.open()
+        self.shared.set(H.ITEM, PAIRING)
+        self.shared.down = True
+        b = self.open(lambda *a, **k: (200, {'data': [1]}, CERT))
+        self.assertFalse(b.paired)
+        with self.assertRaises(H.HueError) as e:
+            b.call('GET', '/x')
+        self.assertIn('shared items', str(e.exception))
+        with self.assertRaises(H.HueError):
+            b.pair()                      # nobody is sent to the button for a key it couldn't keep
+        self.shared.down = False
+        self.assertEqual(b.call('GET', '/x'), [1])
+        self.shared.down = True           # read once, it goes on without
+        self.assertEqual(b.call('GET', '/x'), [1])
+
+    def test_another_module_paired_again(self):
+        new = 'NEWER-0123456789'
+        def ask(ip, method, path, body=None, key=None, pin=None, timeout=5):
+            return (200, {'data': [key]}, CERT) if key == new else (403, None, CERT)
+        self.open()
+        self.shared.set(H.ITEM, PAIRING)
+        b = self.open(ask)
+        hue = Shared(self.reg, 'hue')
+        hue.set(H.ITEM, {**PAIRING, 'key': new})
+        self.assertEqual(b.call('GET', '/x'), [new])      # before the news of it came
+        hue.set(H.ITEM, {**PAIRING, 'ip': '192.168.1.77', 'key': new})
+        self.shared.changed([H.ITEM])
+        self.assertEqual(b.saved['ip'], '192.168.1.77')
+        hue.delete(H.ITEM)
+        self.shared.changed([H.ITEM])
+        self.assertFalse(b.paired)
+
+    def test_a_new_address_never_undoes_a_newer_pairing(self):
+        self.open()
+        self.shared.set(H.ITEM, PAIRING)
+        b = self.open()
+        Shared(self.reg, 'hue').set(H.ITEM, {**PAIRING, 'key': 'NEWER-0123456789'})
+        self.assertEqual(b.store.moved({**PAIRING, 'ip': '192.168.1.9'})['key'], 'NEWER-0123456789')
+        self.assertEqual(self.shared.get(H.ITEM)['ip'], '192.168.1.5')
+
+    def test_what_a_pairing_may_be(self):
+        self.assertEqual(H.checked(PAIRING), PAIRING)
+        for bad in ({'v': 2}, {'ip': '8.8.8.8'}, {'ip': None}, {'key': 'a\r\nX: y'}, {'key': None}, {'cert': 'x'}):
+            with self.assertRaises(ValueError):
+                H.checked({**PAIRING, **bad})
+        for bad in (None, [], {}):
+            with self.assertRaises(ValueError):
+                H.checked(bad)
+
+    def test_the_same_file_as_the_hue_module(self):
+        here, there = (os.path.join(HERE, '..', '..', m, 'hue.py') for m in ('alarm', 'hue'))
+        self.assertEqual(open(here).read(), open(there).read(), 'Change both.')
 
     def test_only_a_home_address(self):
         for bad in ('8.8.8.8', '127.0.0.1', 'example.com', '169.254.1.1'):
@@ -497,11 +618,11 @@ class Hue(Base):
 
     def test_found_again_at_a_new_address(self):
         def answers(ip, method, path):
-            return H.HueError('offline', 'x') if ip == '192.168.1.5' else (200, {'data': [1]}, 'cert')
-        b, calls = self.bridge(answers, ip='192.168.1.5', key='KEY', cert='cert', id='abc')
+            return H.HueError('offline', 'x') if ip == '192.168.1.5' else (200, {'data': [1]}, CERT)
+        b, calls = self.bridge(answers, ip='192.168.1.5')
         self.assertEqual(b.call('GET', '/x'), [1])
-        self.assertEqual(b.saved['ip'], '192.168.1.9')
-        self.assertTrue(all(c[4] == 'cert' for c in calls))
+        self.assertEqual((b.saved['ip'], self.shared.get(H.ITEM)['ip']), ('192.168.1.9', '192.168.1.9'))
+        self.assertTrue(all(c[4] == CERT for c in calls))
         self.assertIsNone(calls[1][3])  # no key until its certificate is known to be the right one
 
     def test_a_preview_puts_a_colored_light_back(self):
@@ -517,7 +638,7 @@ class Hue(Base):
                     lamp['dimming'] = {**lamp['dimming'], **body.get('dimming', {})}
                     lamp['color'] = body.get('color', lamp['color'])
                 return [json.loads(json.dumps(lamp))]
-        bridge = Lamp(self.path('bridge.json'), dm.private_write)
+        bridge = Lamp(H.Pairing(self.shared, self.path('bridge.json')), 'alarm')
         was = bridge.light(A)
         bridge.set(A, True, 3, (0.69, 0.3))
         now = {'began': True, 'left': None, 'from': 1, 'to': 3, 'was': was}
@@ -526,7 +647,7 @@ class Hue(Base):
                                     'dynamics': {'duration': 20000}})
 
     def test_no_key_left_is_said(self):
-        b, _ = self.bridge(lambda *a: (403, None, 'cert'), ip='192.168.1.5', key='KEY', cert='cert')
+        b, _ = self.bridge(lambda *a: (403, None, CERT), ip='192.168.1.5')
         with self.assertRaises(H.HueError) as e:
             b.call('GET', '/x')
         self.assertEqual(e.exception.code, 'unpaired')
@@ -626,6 +747,8 @@ class Tools(Base):
         self.clock = Clock(at('2027-03-01 12:00'))
         self.bridge, self.player = FakeBridge(), FakePlayer()
         self.m = dm.Module(folder=os.path.join(HERE, '..'), state=self.dir)
+        self.reg = dr.Registry(self.path('registry'), signed=lambda n: {'by': 'kyle'}, log=quiet)
+        self.m.shared = Shared(self.reg, 'alarm')
         self.m, self.c = M.main(self.m, bridge=self.bridge, player=self.player, find=lambda: {'kind': 'usb', 'card': 'x', 'device': 'y'},
                                 now=self.clock, ready=lambda: True)
 
@@ -689,6 +812,19 @@ class Tools(Base):
         self.assertIn('Alarms may be silent', ' '.join(self.ok('status')['to_do']))
         self.assertEqual(self.m.outbox.list()[0]['event'], 'report')
         self.assertEqual(self.bridge.sent, [])
+
+    def test_the_hue_module_knows_the_alarms_lights(self):
+        hue = Shared(self.reg, 'hue')
+        self.assertEqual(hue.get('tc.alarm/lights'), {'ids': []})
+        self.ok('use_lights', ids=A)
+        self.assertEqual(hue.get('tc.alarm/lights'), {'ids': [A]})
+        with self.assertRaises(ValueError):
+            self.m.shared.check('tc.alarm/lights', {'ids': [B]})
+        self.m.shared.down = True            # and choosing works without the registry
+        self.assertEqual(self.ok('use_lights', ids=B)['chosen'][0]['name'], 'Lamp B')
+        self.m.shared.down = False
+        self.ok('status')
+        self.assertEqual(hue.get('tc.alarm/lights'), {'ids': [B]})
 
     def test_wrong_things_are_said_in_words(self):
         for action, args in (('week', {'days': {'mon': '26:00'}}), ('date', {'date': 'tomorrow', 'alarm': 'off'}), ('save_routine', {'name': 'x', 'routine': {}}),

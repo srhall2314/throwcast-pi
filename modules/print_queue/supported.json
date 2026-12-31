@@ -1,0 +1,7 @@
+[
+  {
+    "name": "Canon imageCLASS MF731C, MF733C",
+    "match": "^(CN|Canon )MF73[13]C",
+    "send": "pdf"
+  }
+]

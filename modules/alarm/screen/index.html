@@ -12,27 +12,37 @@
 
   /* the clock */
   .clock #clockv { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
-  #ctime { font-size: min(27vw, 50vh); font-weight: 200; letter-spacing: -0.03em; line-height: 1; font-variant-numeric: tabular-nums; }
-  #ctime small { font-size: 0.2em; font-weight: 400; margin-left: 0.12em; vertical-align: 1.1em; letter-spacing: 0; }
-  #cdate { font-size: min(4.2vw, 7.5vh); color: #a7a29a; margin-top: 2vh; }
-  #cnext { font-size: min(3.4vw, 6vh); color: #d9a441; margin-top: 4vh; min-height: 1.2em; }
+  #ctime { font-weight: 200; letter-spacing: -0.03em; line-height: 1; font-variant-numeric: tabular-nums; }
+  /* The time is the same size day and night, asleep or ringing; the small words sit along the bottom, clear of the screen's own … button. */
+  #ctime small { position: fixed; left: 4vw; bottom: 4vh; font-size: min(3.2vw, 5.6vh); font-weight: 400; line-height: 1.2; letter-spacing: 0; }
+  #cdate { position: fixed; left: 0; right: 0; bottom: 4vh; font-size: min(3.2vw, 5.6vh); line-height: 1.2; color: #a7a29a; }
+  #cnext { position: fixed; right: 9vw; bottom: 4vh; font-size: min(3.2vw, 5.6vh); line-height: 1.2; color: #d9a441; }
   .bell { display: inline-block; width: .9em; height: .9em; vertical-align: -.1em; margin-right: .35em; }
-  #buttons { display: none; gap: 3vw; margin-top: 5vh; }
-  #buttons button { font-size: min(4.6vw, 8.4vh); border-radius: 6vh; padding: 3vh 4vw; min-width: 30vw; }
+  /* While an alarm is on, the time is the Stop button: a line around it, broken at the top by the word. */
+  #stop { display: none; position: fixed; left: 1.6vw; right: 1.6vw; top: 5vh; bottom: 13vh; margin: 0; padding: 0; min-width: 0; box-sizing: border-box; border: 0.6vh solid currentColor; border-radius: 17vh; }
+  #stop legend { margin: 0 auto; padding: 0 2vw; font-size: min(4.6vw, 8vh); font-weight: 600; line-height: 1.1; }
+  .sunrise #stop, .preview #stop, .ringing #stop, .snoozed #stop { display: block; }
+  .sunrise #clockv, .preview #clockv, .ringing #clockv, .snoozed #clockv { bottom: 5vh; }
+  #b1 { display: none; position: fixed; left: 50%; transform: translateX(-50%); bottom: 2vh; width: 46vw; height: 15vh; font-size: min(4.6vw, 8.4vh); border-radius: 7.5vh; }
+  .choice #stop { bottom: 20vh; }
+  .choice #clockv { bottom: 12vh; }
+  .choice #b1 { display: block; }
+  .choice #cnext, .choice #cdate, .snoozed #cdate, .preview #cdate { display: none; }
   .main { background: #fff6e4; color: #2b1a05; }
   .side { background: #2b2116; color: #ffe7b8; }
   #open { display: none; }
 
   /* night: red only, digits across the width, the next alarm along the bottom, clear of the screen's own … button */
-  .night #ctime { color: #ff2a12; font-size: min(37vw, 66vh); }
-  .night #ctime.short { font-size: min(47vw, 84vh); }
-  .night #ctime small { position: fixed; left: 4vw; bottom: 4vh; margin: 0; font-size: min(4vw, 7vh); line-height: 1.2; }
+  #ctime { font-size: min(37vw, 66vh); }
+  #ctime.short { font-size: min(47vw, 84vh); }
+  .night #ctime { color: #ff2a12; }
+  .night #ctime small { font-size: min(4vw, 7vh); }
   .night #cdate { display: none; }
-  .night #cnext { color: #d01a0a; font-size: min(4vw, 7vh); position: fixed; right: 9vw; bottom: 4vh; margin: 0; line-height: 1.2; }
+  .night #cnext { color: #d01a0a; font-size: min(4vw, 7vh); }
   .night.peek #ctime { color: #ff5a3c; }
   .night.peek #ctime, .night.peek #ctime.short { font-size: min(30vw, 54vh); }
   .night.peek #cnext { color: #ff2a12; }
-  .night.peek #cdate { display: block; position: fixed; top: 5vh; left: 5vw; margin: 0; color: #e0200e; font-size: min(4vw, 7vh); line-height: 12vh; }
+  .night.peek #cdate { display: block; top: 5vh; left: 5vw; right: auto; bottom: auto; color: #e0200e; font-size: min(4vw, 7vh); line-height: 12vh; }
   .night.peek #open { display: block; position: fixed; top: 5vh; right: 5vw; height: 12vh; padding: 0 4vw; border-radius: 6vh; background: #3a0a05; color: #ff5a3c; font-size: min(4vw, 7vh); }
 
   /* sunrise, ringing, snoozed: dark words on a light sky once it's light */
@@ -40,7 +50,6 @@
   .bright #clockv { color: #2b1a05; }
   .bright #cdate { color: #5a3d14; }
   .bright #cnext { color: #6d4209; }
-  .sunrise.touched #buttons, .preview.touched #buttons, .ringing #buttons, .snoozed #buttons { display: flex; }
 
   /* the next seven days */
   .days #daysv { display: flex; flex-direction: column; padding: 3vh 4vw 9vh; box-sizing: border-box; background: #000; }
@@ -78,12 +87,15 @@
     #ctime.short, .night #ctime.short { font-size: 45vw; }
     .night.peek #ctime, .night.peek #ctime.short { font-size: 35vw; }
     #ctime small, .night #ctime small { position: static; display: block; font-size: 0.24em; margin: 0.3em 0 0; }
-    #cdate, #cnext { font-size: 6vw; }
+    #cdate { font-size: 5.5vw; bottom: 9vh; }
+    #cnext { font-size: 5.5vw; left: 0; right: 0; bottom: 14vh; text-align: center; }
+    #stop, .choice #stop { top: 24vh; bottom: 24vh; border-radius: 12vw; }
+    #stop legend { font-size: 9vw; }
+    .sunrise #clockv, .preview #clockv, .ringing #clockv, .snoozed #clockv, .choice #clockv { bottom: 0; }
+    #b1 { width: 78vw; height: 10vh; bottom: 10vh; font-size: 8vw; }
     .night #cnext { font-size: 5.5vw; left: 0; right: 0; bottom: 14vh; text-align: center; }
     .night.peek #cdate { left: 0; right: 0; top: 16vh; font-size: 6vw; line-height: 1.2; }
     .night.peek #open { height: 8vh; font-size: 6vw; }
-    #buttons { flex-direction: column; gap: 3vh; }
-    #buttons button { font-size: 8vw; width: 78vw; }
     .bar { height: 8vh; } .bar h1 { font-size: 7vw; } .bar button { height: 7vh; font-size: 4.4vw; }
     .day { grid-template-columns: 24vw 27vw 1fr; font-size: 4.2vw; } .day .t { font-size: 5.6vw; } .day .w { font-size: 3.4vw; white-space: normal; } .day .go { display: none; }
     .dial span { font-size: 17vw; } .dial button { width: 24vw; height: 9vh; }
@@ -98,7 +110,8 @@
   <div id="ctime"></div>
   <div id="cdate"></div>
   <div id="cnext"></div>
-  <div id="buttons"><button id="b1" class="side"></button><button id="b2" class="main"></button></div>
+  <fieldset id="stop" role="button" aria-label="Stop the alarm"><legend>Stop</legend></fieldset>
+  <button id="b1" class="side"></button>
   <button id="open">Alarms</button>
 </div>
 <div id="daysv" class="view">
@@ -167,7 +180,9 @@
   }
 
   // ---- drawing
-  var WORDS = { sunrise: ['Stay in bed', 'I\'m up'], ringing: ['Snooze', 'Stop'], snoozed: ['', 'Stop'], preview: ['', 'Stop'] };
+  // Stop is always there while something is on. Ringing has Snooze under it; a tap beside Stop during a sunrise offers
+  // to stay in bed (no alarm, and the light fades off).
+  var OTHER = { sunrise: 'Stay in bed', ringing: 'Snooze' };
   function on() { return !!face && face.mode !== 'idle'; }
   function justUp(now) { return !!face && face.stopped_at > 0 && now.getTime() / 1000 - face.stopped_at < 90; }
 
@@ -181,13 +196,15 @@
 
     var touched = t < touchedUntil;
     var mode = on() ? face.mode : justUp(now) && !touched ? 'up' : 'night';  // a tap after Stop still gets to the alarms
+    var other = mode === 'ringing' || (mode === 'sunrise' && touched) ? OTHER[mode] : '';
     var p = mode === 'night' ? 0 : mode === 'sunrise' || mode === 'preview' ? face.progress : mode === 'snoozed' ? 0.9 : 1;
-    document.body.className = 'clock ' + mode + (mode === 'night' ? '' : p > 0.8 ? ' bright' : ' sun') + (touched ? (mode === 'night' ? ' peek' : ' touched') : '');
+    document.body.className = 'clock ' + mode + (mode === 'night' ? '' : p > 0.8 ? ' bright' : ' sun') + (other ? ' choice' : '') + (touched && mode === 'night' ? ' peek' : '');
     dawn(p);
 
     var c = $('ctime'); c.textContent = hm(h, now.getMinutes()); c.className = c.textContent.length < 5 ? 'short' : '';
     var s = document.createElement('small'); s.textContent = ap(h); c.appendChild(s);
-    $('cdate').textContent = now.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+    var len = mode === 'night' ? 'long' : 'short';
+    $('cdate').textContent = now.toLocaleDateString(undefined, { weekday: len, month: len, day: 'numeric' });
 
     var n = $('cnext');
     if (lost) n.textContent = 'The alarm isn\'t answering';
@@ -200,8 +217,7 @@
     else if (face.next_at) bell(n, when(face.next_at, now));
     else n.textContent = 'No alarm set';
 
-    var w = WORDS[mode] || ['', ''];
-    $('b1').textContent = w[0]; $('b1').style.display = w[0] ? '' : 'none'; $('b2').textContent = w[1];
+    $('b1').textContent = other;
     // Up: the night is over, so the board goes on to its day slides.
     if (slides && mode === 'up' && t / 1000 - face.stopped_at > 4 && endedFor !== face.stopped_at) {
       endedFor = face.stopped_at;
@@ -286,7 +302,7 @@
   $('save').onclick = function () { change({ alarm: 'on', time: pad(Math.floor(edit.minutes / 60)) + ':' + pad(edit.minutes % 60) }); };
 
   $('b1').onclick = function (e) { e.stopPropagation(); first(); };
-  $('b2').onclick = function (e) { e.stopPropagation(); second(); };
+  $('stop').onclick = function (e) { e.stopPropagation(); second(); };
   document.addEventListener('click', function () { if (page === 'clock') { touchedUntil = Date.now() + 15000; draw(); } else idleAt = Date.now() + 60000; });
 
   // Keys, from a remote or keyboard. While an alarm rings, OK or space stops it and any other key snoozes, so a
@@ -298,7 +314,7 @@
     if (e.repeat) return;
     var ok = e.key === 'Enter' || e.key === ' ';
     if (face && face.mode === 'ringing') return ok ? second() : first();
-    if (on() && ok && Date.now() < touchedUntil) return second();
+    if (on() && ok) return second();
     touchedUntil = Date.now() + 15000; draw();
   });
 

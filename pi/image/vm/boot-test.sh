@@ -39,6 +39,7 @@ systemd-run --unit=pi-test systemd-nspawn -q -b -D $R -M pi --private-network --
 run() { systemd-run -q -M pi --collect --pipe --wait /bin/bash -c "$1"; }
 WELCOME='wifi.html?offline=1&first=1'
 for _ in $(seq 60); do sleep 2; run 'curl -s -m 3 http://127.0.0.1:9222/json' 2>/dev/null | grep -qF "$WELCOME" && break; done
+check "Chromium's own offline page never shows first" run '! journalctl -b -u kyle-pi-helper | grep -q "Connected to $(sed -n s/^KYLE_SCREEN_URL=//p /etc/kyle-screen.conf)"'
 sleep 8  # let it draw, and see that it stays
 run 'curl -s -m 3 http://127.0.0.1:9222/json' > "$O/page.json" 2>&1
 check "welcome page with Wi-Fi shows by itself" grep -qF "$WELCOME" "$O/page.json"

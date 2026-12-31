@@ -6,16 +6,15 @@ import datetime, json, os, re, threading, time
 
 DEFAULTS = {
     'lat': None, 'lon': None,   # where the mic is: only birds likely there this week are considered
-    'mic': None,                # an ALSA card name (arecord -l); None: the first USB mic that records at 44.1 kHz or more
-    'gain': None,               # the mic's capture level, 0-100; None: leave it
     'min_score': 0.5,           # a window counts from here
     'sure_score': 0.8,          # one window is enough from here; under it, two within CONFIRM_S
     'show_s': 60,               # the screen shows a bird this long after it was last heard
     'quiet_min': 10,            # the same species doesn't interrupt the screen again for this long
     'keep_days': 365,
 }
-LIMITS = {'lat': (-90, 90), 'lon': (-180, 180), 'gain': (0, 100), 'min_score': (0.05, 1), 'sure_score': (0.05, 1),
+LIMITS = {'lat': (-90, 90), 'lon': (-180, 180), 'min_score': (0.05, 1), 'sure_score': (0.05, 1),
           'show_s': (10, 3600), 'quiet_min': (0, 1440), 'keep_days': (1, 3650)}
+GONE = ('mic', 'gain')   # the Pi has the mic since 0.10.0; a config.json from before may still name these
 # How sure it has to be, as a person picks it: (min_score, sure_score).
 SURE = {'relaxed': (0.35, 0.65), 'normal': (0.5, 0.8), 'strict': (0.7, 0.9)}
 CONFIRM_S = 15
@@ -36,15 +35,12 @@ def settings(path):
         return dict(DEFAULTS), [f'config.json can\'t be read: {e}']
     c, wrong = dict(DEFAULTS), []
     for k, v in got.items():
+        if k in GONE:
+            continue
         if k not in DEFAULTS:
             wrong.append(f'{k} isn\'t a setting')
         elif v is None:
             c[k] = DEFAULTS[k]
-        elif k == 'mic':
-            if isinstance(v, str) and re.match(r'^[A-Za-z0-9_-]{1,32}$', v):
-                c[k] = v
-            else:
-                wrong.append('mic is an ALSA card name')
         elif isinstance(v, bool) or not isinstance(v, (int, float)) or not LIMITS[k][0] <= v <= LIMITS[k][1]:
             wrong.append(f'{k} is {LIMITS[k][0]} to {LIMITS[k][1]}')
         else:
@@ -75,6 +71,24 @@ def save_place(path, lat, lon):
     lat, lon = round(float(lat), 1), round(float(lon), 1)
     save(path, {'lat': lat, 'lon': lon})
     return lat, lon
+
+
+def forget_place(path):
+    """No place: birds of the whole world are considered."""
+    save(path, {'lat': None, 'lon': None})
+
+
+def shared_place(v):
+    """(lat, lon) from the shared item, {lat, lon} to 0.1 of a degree. ValueError says what's wrong."""
+    if not isinstance(v, dict) or set(v) != {'lat', 'lon'}:
+        raise ValueError('It is {"lat": number, "lon": number} and nothing else.')
+    for k, x in v.items():
+        low, high = LIMITS[k]
+        if isinstance(x, bool) or not isinstance(x, (int, float)) or not low <= x <= high:
+            raise ValueError(f'{k} is a number, {low} to {high}.')
+        if round(x, 1) != x:
+            raise ValueError(f'Round {k} to 0.1: the exact place isn\'t kept.')
+    return v['lat'], v['lon']
 
 
 def how_sure(c):

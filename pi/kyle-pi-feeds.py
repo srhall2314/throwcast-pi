@@ -7,8 +7,9 @@ install.sh) because it needs numpy, OpenCV and sherpa-onnx. The helper starts it
 and stops it (SIGTERM) for mute or the session's end. Audio and frames never leave this process: only text, levels
 and counts come out.
 
-  kyle-pi-feeds mic [--device ALSA | --file speech.wav] [--models DIR]
+  kyle-pi-feeds mic [--socket PATH | --file speech.wav] [--models DIR]
     {"ready": "<engine>"}                       once the model is loaded and the mic is open
+                                                (sense_mic.py has it, and shares it with the Pi's modules)
     {"level": 0.42}                             about 12 times a second, 0..1 (-60..-20 dBFS, as Kyle Screens on a Mac)
     {"line": "text", "start": s, "end": s}      a finished line; seconds since {"ready"}
     {"error": "...", "state": "unavailable"}    and it exits
@@ -27,7 +28,7 @@ and counts come out.
 
   --file stands in for the device in tests (a WAV played at its own pace, a photo as every frame).
 """
-import argparse, json, os, signal, subprocess, sys, threading, time, wave
+import argparse, json, os, signal, socket, struct, subprocess, sys, threading, time, wave
 
 MODELS = os.environ.get('KYLE_FEEDS_MODELS', '/usr/local/share/kyle-pi/feeds/models')
 RATE = 16000
@@ -89,29 +90,68 @@ def wav_chunks(path, np, chunk):
             time.sleep(wait)
 
 
-def alsa_chunks(device, np, chunk, restarts=5):
-    """The mic through arecord: 16 kHz mono 16-bit (plughw converts), as float32 chunks.
+def lowpass(np, taps=63, cut=1 / 6 * 0.9):
+    n = np.arange(taps) - (taps - 1) / 2
+    h = 2 * cut * np.sinc(2 * cut * n) * np.kaiser(taps, 6.0)
+    return (h / h.sum()).astype(np.float32)
 
-    arecord exits on an overrun when the Pi is busy (28 s into a print on a Pi 4). It's started
-    again, up to `restarts` times in a row, with a bigger buffer; a run that lasted a minute resets the count."""
-    proc = {'p': None}
-    signal.signal(signal.SIGTERM, lambda *a: (proc['p'] and proc['p'].terminate(), sys.exit(0)))
+
+class Third:
+    """48 kHz to 16 kHz, a piece at a time: what's too high for 16 kHz goes, then every third sample."""
+
+    def __init__(self, np):
+        self.np, self.h = np, lowpass(np)
+        self.tail = np.zeros(len(self.h) - 1, dtype=np.float32)
+        self.skip = 0
+
+    def take(self, x):
+        x = self.np.concatenate((self.tail, x))
+        self.tail = x[-(len(self.h) - 1):]
+        y = self.np.convolve(x, self.h, mode='valid')
+        out = y[self.skip::3]
+        self.skip = (self.skip - len(y)) % 3
+        return out.astype(self.np.float32)
+
+
+NO_MIC = 15   # s without a working mic before it's said
+
+
+def shared_chunks(path, np, restarts=5):
+    """The Pi's shared mic (sense_mic.py): 48 kHz there, 16 kHz float32 here. Ends with fail() when there's no mic, or
+    live listening isn't allowed on it."""
+    signal.signal(signal.SIGTERM, lambda *a: os._exit(0))
     tries = 0
     while True:
-        p = proc['p'] = subprocess.Popen(['arecord', '-q', '-D', device, '-f', 'S16_LE', '-r', str(RATE), '-c', '1', '-t', 'raw',
-                                          '--buffer-time=500000'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        began = time.time()
-        while True:
-            b = p.stdout.read(chunk * 2)
-            if not b:
-                break
-            yield np.frombuffer(b, dtype=np.int16).astype(np.float32) / 32768
-        err = p.stderr.read().decode(errors='replace').strip()
-        p.wait()
+        third, began, wrong = Third(np), time.time(), 'The Pi\'s mic service isn\'t answering.'
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(NO_MIC)
+                s.connect(path)
+                s.sendall(b'{"op": "listen"}\n')
+                with s.makefile('rb') as f:
+                    heard = time.time()
+                    while True:
+                        kind, n = struct.unpack('>BI', f.read(5))
+                        body = f.read(n)
+                        if kind == 1:
+                            heard = time.time()
+                            yield third.take(np.frombuffer(body, dtype=np.int16).astype(np.float32) / 32768)
+                            continue
+                        said = json.loads(body)
+                        if said.get('ended'):
+                            fail(said['ended'])
+                        if said.get('error'):
+                            wrong = f'The mic isn\'t working: {said["error"]}.'
+                            if said['error'] == 'no mic':
+                                fail('This Pi has no mic now.')
+                        if time.time() - heard > NO_MIC:
+                            raise OSError
+        except (OSError, struct.error, ValueError):
+            pass
         tries = 1 if time.time() - began > 60 else tries + 1
         if tries > restarts:
-            fail(f'The mic stopped: {err[:200] or "arecord ended"}')
-        emit({'log': f'mic: arecord ended ({err[:120] or "no reason"}); starting it again'})
+            fail(wrong)
+        emit({'log': f'mic: {wrong} Trying again'})
         time.sleep(0.5)
 
 
@@ -171,7 +211,7 @@ def mic(args):
     asr, vad, engine = recognizer(args.models)
     window = 512  # what Silero takes at 16 kHz
     chunk = RATE // 20  # 50 ms reads
-    source = wav_chunks(args.file, np, chunk) if args.file else alsa_chunks(args.device, np, chunk)
+    source = wav_chunks(args.file, np, chunk) if args.file else shared_chunks(args.socket, np)
     level = Level()
     pending = np.zeros(0, dtype=np.float32)
     heard = 0  # samples so far, for line times
@@ -588,7 +628,7 @@ def main():
     ap = argparse.ArgumentParser(prog='kyle-pi-feeds')
     sub = ap.add_subparsers(dest='feed', required=True)
     m = sub.add_parser('mic')
-    m.add_argument('--device', default='default')
+    m.add_argument('--socket', default='/run/sense-mic/mic.sock')
     m.add_argument('--file')
     m.add_argument('--models', default=MODELS)
     c = sub.add_parser('camera')

@@ -1,13 +1,15 @@
 [Unit]
 Description=Device module %i (/opt/device-modules/%i), as dm-%i
-After=kyle-pi-root.service
-Wants=kyle-pi-root.service
+After=kyle-pi-root.service device-registry.service
+Wants=kyle-pi-root.service device-registry.service
 
 [Service]
 # Started and stopped by the screen helper (through kyle-pi-root) when the module's hardware comes and goes. Its groups
 # and network come from its module.json, in device-module@%i.service.d/needs.conf (kyle-pi-root writes it).
 User=dm-%i
 Group=dm-%i
+# As root, before each start: is the folder as it was signed? (0.25)
+ExecStartPre=-+/usr/local/bin/device-module verify %i
 ExecStart=/usr/local/bin/device-module run %i
 Restart=always
 RestartSec=5

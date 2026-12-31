@@ -1,0 +1,23 @@
+{
+  "contract": 1,
+  "name": "print_queue",
+  "version": "0.1.3",
+  "title": "Print queue (paper printers)",
+  "about": "Prints PDFs, pictures and text on an ordinary paper printer on the home network (AirPrint). Not the 3D printer.",
+  "instructions": "Start with print_queue.status: it says which printer is chosen, what's wrong with it, and the jobs.\n\nFirst time: print_queue.find lists the printers on the network (call it again while it says searching). Tell the person what's there and let THEM pick, then print_queue.use with its id. Only printers marked supported can be used.\n\nTo print a PDF, JPEG, PNG or WebP: send the file to Kyle for a device first, then print_queue.print with its file id. Plain text (a list, a note) goes in text, no file needed. Word files and web pages: make a PDF of them yourself first.\n\nPrinting takes a while: the answer is usually \"preparing\". Follow it with print_queue.status and the job's id. Don't send it again because an answer was slow: that prints it twice.\n\nneeds_ok means the job is longer than the owner's page limit. Tell the person how many pages it is and ask. If they say yes: print_queue.print {job, confirm_pages}. Never confirm by yourself, and change page_limit only when the person asks for that.\n\nuncertain means the Pi lost the printer while sending: the job may have printed. Ask the person to look before you send it again.\n\nA job waits up to an hour for a printer that's off or asleep, then it's dropped and the owner gets a note.",
+  "author": "Throwcast",
+  "license": "MIT",
+  "run": ["python3", "main.py"],
+  "detect": "always",
+  "needs": { "groups": [], "network": "lan" },
+  "packages": ["ghostscript", "python3-pil", "fonts-dejavu-core"],
+  "settings": [
+    {"type": "info", "key": "printer", "label": "Printer"},
+    {"type": "number", "key": "page_limit", "label": "Ask first above", "min": 5, "max": 200, "step": 5, "unit": "pages"},
+    {"type": "button", "action": "test_page", "label": "Print a test page"}
+  ],
+  "sandbox": {
+    "page": { "exec": "/usr/bin/python3", "memory_mb": 1024, "timeout_s": 120 },
+    "gs": { "exec": "/usr/bin/gs", "memory_mb": 512, "timeout_s": 600 }
+  }
+}

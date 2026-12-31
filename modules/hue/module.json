@@ -1,0 +1,13 @@
+{
+  "contract": 1,
+  "name": "hue",
+  "version": "0.1.1",
+  "title": "Philips Hue lights",
+  "about": "The owner's Philips Hue lights, rooms, scenes and sensors, over the home network. Needs a Hue bridge.",
+  "instructions": "hue.status first: it says whether a Hue bridge is paired. If not, hue.pair: a pairing this Pi already has (the alarm clock's, say) is used as it is; if the answer says waiting, tell the person to press the round button on their bridge, then hue.status until it's paired.\n\nhue.list shows every room and zone, with its lights and how they are now. Ask for one kind to see more: light, scene, sensor or switch.\n\nhue.set changes one light, or a whole room or zone, by name or id. Give only what should change. Brightness, color, white or an effect also turns it on. To change a whole room, give its name rather than each light's: it's one message and they change together. hue.scene turns on a scene saved in the Hue app.\n\nPeople may be asleep or in the dark: change only what was asked for, and don't turn on a room to try something. If the answer has a note about the alarm clock, tell the person.\n\nSensors and switches can only be read. Making scenes and automations, and adding or renaming lights, is done in the Hue app.",
+  "author": "Throwcast",
+  "license": "MIT",
+  "run": ["python3", "main.py"],
+  "detect": "always",
+  "needs": { "groups": [], "network": "lan" }
+}

@@ -7,6 +7,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: write   # the draft release
+  id-token: write   # the signed record of what built it
+  attestations: write
 concurrency:
   group: card-image
 jobs:
@@ -33,6 +35,11 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/image"
           pi/image/package-image.sh "$RUNNER_TEMP/image/kyle-pi-$V.img" "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
           ls -l "$RUNNER_TEMP/image"; cat "$RUNNER_TEMP/image/kyle-pi.rpi-imager-manifest"
+      - name: Sign a record of the code it was built from
+        if: ${{ !github.event.repository.private }}   # GitHub offers it for public repos only
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ runner.temp }}/image/kyle-pi-${{ env.V }}.img.xz
       - name: Logs and the first screen
         if: always()
         uses: actions/upload-artifact@v4

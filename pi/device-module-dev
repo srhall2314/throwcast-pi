@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 device-module-dev: try a device module on your own computer, no Pi and no Kyle account needed. Standard library only.
-Runs on Linux and macOS (Python 3.9+). Copy it beside device_module.py, or run it from this folder.
+Runs on Linux and macOS (Python 3.9+). Copy it beside device_module.py and device_registry.py, or run it from
+this folder.
 
   device-module-dev check <folder>                  start the module, check what it declares as Kyle will, show what an AI sees
   device-module-dev call <folder> <tool> [json]     one tool call, as Kyle's device_action makes it: printer.status '{"since": 0}'
@@ -23,12 +24,13 @@ module.json asks for, and USB detection (the module starts whatever is plugged i
 reachable from this computer, or the module must cope with it missing. Then install it on a Pi: copy the folder to
 /opt/device-modules/<name>/ and run `sudo device-module reload`.
 """
-import getpass, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
+import getpass, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, '/usr/local/share/kyle-pi')
 import device_module as dm
+import device_registry
 
 # Kyle's own checks on a declaration (on its server). Keep in step with them.
 TOOL_NAME = re.compile(r'^[a-z][a-z0-9_]{0,29}\.[a-z][a-z0-9_]{0,39}$')
@@ -37,7 +39,7 @@ STREAM_NAME = re.compile(r'^[a-z][a-z0-9_.-]{0,39}$')
 MIME = re.compile(r'^[a-z]+/[a-z0-9.+-]+$', re.I)
 ARG_TYPES = ('string', 'number', 'boolean', 'object', 'file')
 STREAM_KINDS = ('transcript', 'audio', 'image', 'video', 'telemetry')
-MAX_TOOLS, MAX_ARGS, MAX_STREAMS, MAX_DATA = 32, 16, 32, 16 * 1024
+MAX_TOOLS, MAX_ARGS, MAX_STREAMS, MAX_DATA = dm.TOOLS_MAX, 16, dm.STREAMS_MAX, 16 * 1024
 
 
 def kyle_problems(name, hello):
@@ -47,7 +49,9 @@ def kyle_problems(name, hello):
     if not isinstance(tools, list) or not isinstance(streams, list):
         return [('error', 'tools and streams are lists.')]
     if len(tools) > MAX_TOOLS:
-        out.append(('error', f'{len(tools)} tools: Kyle takes at most {MAX_TOOLS} from the whole Pi, all modules together.'))
+        out.append(('error', f'{len(tools)} tools: a module has at most {MAX_TOOLS}, and the Pi drops the rest.'))
+    elif len(tools) >= dm.TOOLS_WARN:
+        out.append(('note', f'{len(tools)} tools: an AI reads them all to use one. Under {dm.TOOLS_WARN} is better; one tool with an argument often does for several.'))
     seen = set()
     for i, t in enumerate(tools):
         at = f'tools[{i}]'
@@ -102,7 +106,7 @@ def kyle_problems(name, hello):
         if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not 5 <= ttl <= 120):
             out.append(('error', f'{at}: ttl is seconds, 5 to 120.'))
     if len(streams) > MAX_STREAMS:
-        out.append(('error', f'{len(streams)} streams: at most {MAX_STREAMS}.'))
+        out.append(('error', f'{len(streams)} streams: a module has at most {MAX_STREAMS}.'))
     for i, s in enumerate(streams):
         if not isinstance(s, dict):
             out.append(('error', f'streams[{i}] is an object.'))
@@ -177,8 +181,15 @@ class Running:
         self.tmp = tempfile.mkdtemp(prefix='dm-')       # short: a socket path has a ~100 character limit
         self.sock = os.path.join(self.tmp, 'module.sock')
         self.log = os.path.join(self.tmp, 'module.log')
+        # The Pi's registry (m.shared), here for this one module, as an unsigned module has it.
+        self.registry = device_registry.Registry(os.path.join(self.state, 'registry'), signed=lambda n: {'by': 'none'}, log=lambda *a: None)
+        shared = os.path.join(self.tmp, 'registry.sock')
+        threading.Thread(target=dm.serve, args=(shared, lambda msg, fds, user: self.registry.handle(msg, fds, 'dm-' + self.name)),
+                         kwargs={'allow': lambda u: True, 'mode': 0o600}, daemon=True).start()
+        while not os.path.exists(shared):
+            time.sleep(0.01)
         env = {**os.environ, 'DEVICE_MODULE_NAME': self.name, 'DEVICE_MODULE_DIR': self.folder,
-               'DEVICE_MODULE_STATE': self.state, 'DEVICE_MODULE_SOCKET': self.sock,
+               'DEVICE_MODULE_STATE': self.state, 'DEVICE_MODULE_SOCKET': self.sock, 'DEVICE_REGISTRY_SOCKET': shared,
                'DEVICE_MODULE_FILES': os.path.join(self.state, 'files'),
                'DEVICE_MODULE_DEV_CALLER': getpass.getuser(), 'PYTHONDONTWRITEBYTECODE': '1',
                'PYTHONPATH': HERE + (os.pathsep + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else '')}
@@ -333,6 +344,7 @@ HELP = '''  <tool> [json]     call a tool: status, or printer.status {"since": 0
   hello             what it declares (checked again)
   state             busy, rev, reading, status card
   outbox            notices waiting for the owner's Inbox
+  shared            what it keeps in the registry (m.shared), as the owner's AI sees it
   output            what the module printed
   quit              stop it (op stop) and leave'''
 
@@ -358,6 +370,8 @@ def shell(m, hello):
                 report(m, r.get('value') or {})
             elif cmd in ('state', 'outbox'):
                 print(json.dumps(m.ask({'op': cmd}).get('value'), indent=2, ensure_ascii=False))
+            elif cmd == 'shared':
+                print(json.dumps(m.registry.ai_list({}), indent=2, ensure_ascii=False))
             elif cmd == 'output':
                 print(m.output())
             else:

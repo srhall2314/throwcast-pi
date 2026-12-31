@@ -313,6 +313,18 @@ def kiosk_profile(user=KIOSK_USER):
     return os.path.join(home, '.config', 'chromium')
 
 
+def free_remote_mic(call=None):
+    """Before a reset: the remote mic this Pi is paired with is let go, so another can pair with it (sense_mic.py reaches it;
+    this service has no network). One that isn't answering keeps its claim until its card is written again."""
+    try:
+        r = (call or kyle_ipc.call)(os.environ.get('SENSE_MIC_SOCKET', '/run/sense-mic/mic.sock'), {'op': 'reset'}, timeout=30)
+        freed = (r.get('value') or {}).get('freed')
+        if freed is not None:
+            log('Reset: the remote mic', 'is free again' if freed else 'didn\'t answer, so its card has to be written again')
+    except kyle_ipc.IPCError as e:
+        log('Reset: the mic service didn\'t answer:', e)
+
+
 def forget_screen(state=None, profile=None, run=subprocess.run):
     """A reset: what this Pi knows of its owner goes. Chromium's profile (the screen's cookie: a new code next start), and
     everything in the state folder (source keys, app stores, caches, the job buffer, printer files, notices). Wi-Fi, the
@@ -320,13 +332,24 @@ def forget_screen(state=None, profile=None, run=subprocess.run):
     state = state or STATE
     gone = []
     # Nothing writes the state back while it goes: the kiosk, the screen service and the device modules stop first.
-    run(['systemctl', 'stop', 'kyle-screen', 'kyle-pi-helper', 'device-module@*'], check=False)
+    run(['systemctl', 'stop', 'kyle-screen', 'kyle-pi-helper', 'device-module@*', 'device-registry', 'sense-mic'], check=False)
     # Each device module's own state (print files, job buffers, notices) goes too; the modules themselves stay.
     mstate = os.environ.get('DEVICE_MODULES_STATE', '/var/lib/device-modules')
     if state is STATE and os.path.isdir(mstate):
         for name in os.listdir(mstate):
             shutil.rmtree(os.path.join(mstate, name), ignore_errors=True)
             gone.append(os.path.join(mstate, name))
+    # What the modules kept and shared (0.25), a light bridge's key among it.
+    registry = os.environ.get('DEVICE_REGISTRY_DIR', '/var/lib/device-registry')
+    if state is STATE and os.path.isdir(registry):
+        for name in os.listdir(registry):
+            os.remove(os.path.join(registry, name))
+            gone.append(os.path.join(registry, name))
+    mics = os.environ.get('SENSE_MIC_DIR', '/var/lib/sense-mic')
+    if state is STATE and os.path.isdir(mics):
+        for name in os.listdir(mics):
+            os.remove(os.path.join(mics, name))
+            gone.append(os.path.join(mics, name))
     # The kiosk's profile, and the one a Pi from before 0.15 kept under pi (install.sh moves it; this is in case).
     for p in ([profile] if profile is not None else [kiosk_profile(), kiosk_profile('pi')]):
         if p and os.path.isdir(p):
@@ -367,6 +390,7 @@ def forget_screen(state=None, profile=None, run=subprocess.run):
 def restart_pi(reset=False, wait=2, run=subprocess.run):
     time.sleep(wait)
     if reset:
+        free_remote_mic()
         log('Reset: forgot', ', '.join(forget_screen(run=run)) or 'nothing')
     log('Restarting the Pi' + (' after a reset' if reset else ''))
     run(['systemctl', 'reboot'], check=False)
@@ -395,8 +419,8 @@ SANDBOX_DIR = os.environ.get('DEVICE_SANDBOX_DIR', '/var/lib/device-sandbox')  #
 SANDBOX_LOCK = threading.Lock()  # one job at a time: a slicer can take a GB of memory
 INSTALLING = set()
 MODULES_STATE = os.environ.get('DEVICE_MODULES_STATE', '/var/lib/device-modules')
-FILES_FAILED = {}         # module -> when its files last failed: not fetched again for FILES_RETRY
-FILES_RETRY = 3600
+FILES_FAILED = {}         # module -> (when its files last failed, how many times in a row)
+FILES_RETRY = 3600        # the longest wait before failed files are fetched again: 5, 15, 45 min, then this
 ARG = re.compile(r'^[A-Za-z0-9_.,:=%+@/-]{1,200}$')
 FILE_NAME = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,39}$')
 MAX_IN = 200 * 1024 * 1024
@@ -520,7 +544,8 @@ def fetch_files(name, files, run=subprocess.run):
         log('modules:', name, 'fetching', f['name'], f'({f["bytes"] // 1024} KB)')
         r = run(['systemd-run', '--quiet', '--wait', '--collect', '--pipe', f'--unit=device-module-files-{name}',
                  '-p', 'ProtectSystem=strict', '-p', f'ReadWritePaths={d}', '-p', 'ProtectHome=yes', '-p', 'PrivateTmp=yes',
-                 '/usr/bin/curl', '-fsSL', '--proto', '=https', '--retry', '3', '--max-time', '1800',
+                 # --retry: a busy host (429, 5xx) is asked again when it says, or after 1 s, 2 s, 4 s and so on.
+                 '/usr/bin/curl', '-fsSL', '--proto', '=https', '--retry', '6', '--max-time', '1800',
                  '--max-filesize', str(f['bytes']), '-o', part, '--', f['url']],
                 capture_output=True, text=True, timeout=2000)
         try:
@@ -588,7 +613,8 @@ def module_start(name, run=subprocess.run):
     files = [f for f in gone if not f.get('optional')]
     if len(gone) > len(files):
         fetch_optional(name, run=run)
-    if files and time.time() - FILES_FAILED.get(name, 0) < FILES_RETRY:
+    failed_at, times = FILES_FAILED.get(name, (0, 1))
+    if files and time.time() - failed_at < min(FILES_RETRY, 300 * 3 ** (times - 1)):
         return {'state': 'files_failed'}
     if missing or files:
         if name in INSTALLING:
@@ -598,7 +624,7 @@ def module_start(name, run=subprocess.run):
         def install():
             try:
                 if files and fetch_files(name, files, run=run):
-                    FILES_FAILED[name] = time.time()
+                    FILES_FAILED[name] = (time.time(), FILES_FAILED.get(name, (0, 0))[1] + 1)
                     return
                 FILES_FAILED.pop(name, None)
                 if not missing:

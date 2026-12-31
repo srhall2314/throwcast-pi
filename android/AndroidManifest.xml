@@ -4,8 +4,8 @@
      it's on the apps row and starts at boot). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="ai.instantcontext.kyle.frame"
-    android:versionCode="15"
-    android:versionName="0.10.3">
+    android:versionCode="17"
+    android:versionName="0.11.1">
 
     <!-- Target 28: Android 15 and later refuse to install an app that targets less than 24, and warn on opening one below 28. -->
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="28" />

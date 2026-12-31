@@ -13,5 +13,5 @@ echo "3cf6cd6892e32e2b4c1c39e0f52f5248a2f5b37646fdfbb79a66b46b618414ed  $JSON" |
 javac -source 8 -target 8 -cp "$JSON" -d build/test $(find src/ai/instantcontext/kyle/frame/apps -name '*.java') test/AppsTest.java 2>&1 | grep -v "bootstrap class path\|^1 warning\|options were not recognized\|source value 8\|target value 8\|To suppress" || true
 java -cp "build/test:$JSON" AppsTest
 F=src/ai/instantcontext/kyle/frame/feeds
-javac -source 8 -target 8 -cp "build/test:$JSON" -d build/test $F/Level.java $F/Wav.java $F/Sense.java $F/Wave.java test/FeedsTest.java 2>&1 | grep -v "bootstrap class path\|^1 warning\|options were not recognized\|source value 8\|target value 8\|To suppress" || true
+javac -source 8 -target 8 -cp "build/test:$JSON" -d build/test $F/Level.java $F/Wav.java $F/Sense.java $F/Wave.java $F/ModulesMessage.java test/FeedsTest.java 2>&1 | grep -v "bootstrap class path\|^1 warning\|options were not recognized\|source value 8\|target value 8\|To suppress" || true
 java -cp "build/test:$JSON" ai.instantcontext.kyle.frame.feeds.FeedsTest

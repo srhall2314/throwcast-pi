@@ -1,6 +1,6 @@
 """Tests for device modules on the Pi (0.17): the manifest check and the module side (device_module), the helper's
 loader (module_host), and how the helper declares, routes and posts for them. Run: python3 -m unittest discover -s pi/test"""
-import hashlib
+import base64, hashlib
 import getpass, importlib.machinery, importlib.util, json, os, re, shutil, sys, tempfile, threading, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -198,7 +198,7 @@ class Fakes:
             self.mods[args['name']].alive = True
         if op == 'modules.stop' and args['name'] in self.mods:
             self.mods[args['name']].alive = False
-        return {'state': 'started'}
+        return {'state': self.starts}
 
 
 class Notes:
@@ -217,18 +217,21 @@ class Loader(unittest.TestCase):
         self.notes = Notes()
         self.host = mh.Host(self.f.ask, log=lambda *a: None, modules_dir=self.root, call=self.f.call, ids=lambda: self.f.ids, notices=self.notes)
 
+    def said(self):
+        return [{k: v for k, v in m.items() if k not in ('signed', 'tools', 'streams', 'settings', 'shares')} for m in self.host.entries()]
+
     def test_starts_on_detect_and_declares_its_tools(self):
         self.host.tick(now=1000)
         self.assertEqual(self.f.asked, [('modules.start', 'printer')])  # nothing answered: asked to start
-        self.assertEqual(self.host.versions(), [{'name': 'printer', 'version': '1.2.0', 'running': False}])
+        self.assertEqual(self.said(), [{'name': 'printer', 'version': '1.2.0', 'running': False}])
         self.f.mods['printer'] = FakeModule('printer', streams=[{'name': 'printer', 'kind': 'telemetry', 'about': 'x'}])
         self.assertTrue(self.host.tick(now=1005))
         self.assertEqual([t['name'] for t in self.host.tools()], ['printer.status'])
         self.assertEqual([s['name'] for s in self.host.streams()], ['printer'])
-        self.assertEqual(self.host.versions(), [{'name': 'printer', 'version': '1.2.0', 'running': True}])
+        self.assertEqual(self.said(), [{'name': 'printer', 'version': '1.2.0', 'running': True}])
         write(self.root, 'printer', title='3D printer', about='A printer.', instructions='Status first.')
         self.host.mods['printer'].manifest = dm.read_manifest(os.path.join(self.root, 'printer'))
-        self.assertEqual(self.host.versions(), [{'name': 'printer', 'version': '1.2.0', 'title': '3D printer', 'about': 'A printer.', 'instructions': 'Status first.', 'running': True}])
+        self.assertEqual(self.said(), [{'name': 'printer', 'version': '1.2.0', 'title': '3D printer', 'about': 'A printer.', 'instructions': 'Status first.', 'running': True}])
         self.assertEqual(self.host.names(), {'printer'})
 
     def test_not_started_without_its_hardware_and_stopped_when_gone(self):
@@ -250,6 +253,77 @@ class Loader(unittest.TestCase):
         self.host.tick(now=1102)
         self.assertIn(('modules.stop', 'printer'), self.f.asked)
         self.assertEqual(self.host.tools(), [])
+
+    def test_says_why_it_isnt_running(self):
+        why = lambda: self.host.entries()[0].get('why')
+        def told():
+            with self.assertRaises(dm.ToolError) as e:
+                self.host.run('printer', 'status', {})
+            return str(e.exception)
+        self.f.ids = set()
+        self.host.tick(now=1000)
+        self.assertEqual(why(), 'off')
+        self.f.ids, self.f.starts = {'1a86:7523'}, 'installing'
+        self.host.tick(now=1001)
+        self.assertEqual(why(), 'setting_up')
+        self.assertIn('still downloading', told())
+        self.f.starts = 'files_failed'
+        self.host.tick(now=1010)   # asked again only after a minute
+        self.assertEqual(why(), 'setting_up')
+        self.host.tick(now=1062)
+        self.assertEqual(why(), 'download_failed')
+        self.assertIn("didn't download", told())
+        self.f.starts = 'started'
+        self.host.tick(now=1123)
+        self.assertIsNone(why())   # just started: no guess
+        self.f.mods['printer'] = FakeModule('printer')
+        self.host.tick(now=1184)
+        self.host.tick(now=1185)
+        self.assertEqual((self.host.entries()[0]['running'], why()), (True, None))
+
+    def test_its_actions_stay_known_while_its_hardware_is_off(self):
+        path = os.path.join(tempfile.mkdtemp(), 'known.json')
+        new = lambda: mh.Host(self.f.ask, log=lambda *a: None, modules_dir=self.root, call=self.f.call, ids=lambda: self.f.ids, known=path)
+        tools = lambda host: [(m['running'], [t['name'] for t in m['tools']]) for m in host.entries()]
+        host = new()
+        self.f.ids = set()
+        host.tick(now=1000)
+        self.assertEqual(tools(host), [(False, [])])  # never on yet: nothing to show
+        self.assertFalse(os.path.exists(path))
+        self.f.ids, self.f.mods['printer'] = {'1a86:7523'}, FakeModule('printer')
+        host.tick(now=1001)
+        self.assertEqual(tools(host), [(True, ['printer.status'])])
+        # Its program runs and the printer itself doesn't answer (available): declared, not running, and its own word on a call.
+        m = self.f.mods['printer']
+        had, m.tools, m.rev = m.tools, [], '1.0'
+        host.tick(now=1002)
+        self.assertEqual((tools(host), host.tools()), ([(False, ['printer.status'])], []))
+        self.assertEqual(host.run('printer', 'status', {}), {'ok': 1})
+        m.tools, m.rev = had, '1.1'
+        host.tick(now=1003)
+        self.assertEqual(tools(host), [(True, ['printer.status'])])
+        # The Pi starts again with the printer off.
+        self.f.ids, m.alive = set(), False
+        host = new()
+        host.tick(now=2000)
+        self.assertEqual(tools(host), [(False, ['printer.status'])])
+        fetched = []
+        with self.assertRaises(dm.ToolError) as e:
+            host.run('printer', 'status', {'file': {'id': 'f', 'url': 'x', 'sha256': 'x', 'bytes': 1}}, fetch=fetched.append)
+        self.assertEqual((e.exception.code, fetched), ('offline', []))
+        # Plugged in and still starting is another thing.
+        self.f.ids = {'1a86:7523'}
+        host.tick(now=2001)
+        with self.assertRaises(dm.ToolError) as e:
+            host.run('printer', 'status', {})
+        self.assertEqual(e.exception.code, 'unavailable')
+        # Taken off the Pi: forgotten.
+        shutil.rmtree(os.path.join(self.root, 'printer'))
+        host.tick(now=2002)
+        self.assertEqual((host.entries(), mh.read_known(path)), ([], {}))
+        with open(path, 'w') as f:
+            f.write('not json')
+        self.assertEqual(mh.read_known(path), {})
 
     def test_wildcard_and_always(self):
         self.assertTrue(mh.wanted({'detect': {'usb': ['2341:*']}}, {'2341:0043'}))
@@ -329,7 +403,7 @@ class Loader(unittest.TestCase):
         m = self.f.mods['printer'] = FakeModule('printer')
         m.rows = [{'key': k, 'rev': f'r{k}', 'at': 'x', 'fields': {'n': 1}} for k in 'abc']
         self.host.tick(now=1000)
-        self.assertEqual(self.host.versions()[0]['rows']['about'], 'x')
+        self.assertEqual(self.said()[0]['rows']['about'], 'x')
         sent, answer = [], [(409, None)]
         self.host.save_rows = lambda name, rows: (sent.append((name, rows)), answer[0])[1]
         self.host.relay_rows(now=1000)
@@ -358,33 +432,60 @@ class HelperWithModules(unittest.TestCase):
         self.posts.append(body)
         return {'ok': True}
 
-    def test_declares_abilities_then_modules_and_clears_when_gone(self):
+    def sent(self, name):
+        return next((m for m in self.posts[-1]['modules'] if m['name'] == name), None)
+
+    def test_says_its_own_parts_then_modules_and_clears_when_gone(self):
         state = {}
         self.f.ids = set()
-        self.assertTrue(h.declare_tools(self.post, state))
-        self.assertEqual(self.posts[-1], {'v': 1, 'type': 'tools', 'tools': h.ABILITIES + [h.ROTATE_TOOL] + h.MODULES_TOOLS, 'protocol': '1.5'})  # the folder isn't read yet: nothing said about modules
-        h.declare_tools(self.post, state)
+        self.assertFalse(h.tell_modules(self.post, state))   # the folder isn't read yet: nothing said
+        self.assertEqual(self.posts, [])
+        h.modules.tick(now=1000)
+        self.assertTrue(h.tell_modules(self.post, state))
+        m = self.posts[-1]
+        self.assertEqual((m['v'], m['type'], m['protocol'], m['client'], m['can']), (1, 'modules', '1.9', 'kyle-pi', ['client', 'restart']))
+        self.assertEqual([x['name'] for x in m['modules']], ['base', 'screens', 'sense', 'printer'])
+        self.assertEqual([x['name'] for x in self.sent('base')['tools']], ['modules.add', 'modules.remove', 'shared.read', 'shared.write', 'shared.delete'])
+        self.assertEqual([x['name'] for x in self.sent('screens')['tools']], ['chime.play', 'screen.wake', 'screen.sleep', 'display.rotate'])
+        self.assertEqual(self.sent('printer')['running'], False)
+        h.tell_modules(self.post, state)
         self.assertEqual(len(self.posts), 1)  # no change: not again
         self.f.ids = {'1a86:7523'}
-        h.modules.tick(now=1000)
-        h.declare_tools(self.post, state)
-        self.assertEqual([t['name'] for t in self.posts[-1]['tools']], ['chime.play', 'screen.wake', 'screen.sleep', 'display.rotate', 'modules.add', 'modules.remove', 'status.view', 'printer.status'])
-        self.assertEqual(self.posts[-1]['modules'], [{'name': 'printer', 'version': '1.2.0', 'running': True}])
-        self.f.ids = set()
         h.modules.tick(now=1001)
+        h.tell_modules(self.post, state)
+        self.assertEqual([x['name'] for x in self.sent('printer')['tools']], ['printer.status'])
+        self.assertIn('status.view', [x['name'] for x in self.sent('screens')['tools']])
+        self.assertEqual((self.sent('printer')['running'], self.sent('printer')['signed']), (True, 'none'))
+        self.f.ids = set()
+        h.modules.tick(now=1002)
         h.modules.tick(now=1100)
-        h.declare_tools(self.post, state)
-        self.assertEqual(self.posts[-1]['tools'], h.ABILITIES + [h.ROTATE_TOOL] + h.MODULES_TOOLS)
-        self.assertEqual(self.posts[-1]['modules'], [{'name': 'printer', 'version': '1.2.0', 'running': False}])  # unplugged: still here
+        h.tell_modules(self.post, state)
+        self.assertEqual((self.sent('printer')['running'], [t['name'] for t in self.sent('printer')['tools']]), (False, ['printer.status']))  # unplugged: still here
+        self.assertNotIn('status.view', [x['name'] for x in self.sent('screens')['tools']])
+        with self.assertRaises(dm.ToolError) as e:
+            h.modules.run('printer', 'status', {})
+        self.assertEqual(e.exception.code, 'offline')
+        self.assertTrue(h.allowed('base', 'printer', 'status') and not h.allowed('base', 'nothing', 'status'))
         shutil.rmtree(os.path.join(h.modules.dir, 'printer'))
         h.modules.tick(now=1105)
-        h.declare_tools(self.post, state)
-        self.assertEqual(self.posts[-1]['modules'], [])  # taken off the Pi: gone
+        h.tell_modules(self.post, state)
+        self.assertIsNone(self.sent('printer'))  # taken off the Pi: gone
 
-    def test_a_refused_declaration_is_tried_again(self):
+    def test_a_refused_message_is_tried_again(self):
         state = {}
-        self.assertFalse(h.declare_tools(lambda b: None, state))
-        self.assertTrue(h.declare_tools(self.post, state))
+        h.modules.tick(now=1000)
+        self.assertFalse(h.tell_modules(lambda b: None, state))
+        self.assertTrue(h.tell_modules(self.post, state))
+
+    def test_with_no_screen_nothing_that_needs_one(self):
+        real, h.has_screen = h.has_screen, lambda: False
+        try:
+            h.modules.tick(now=1000)
+            h.tell_modules(self.post, {})
+        finally:
+            h.has_screen = real
+        self.assertIs(self.posts[-1]['screen'], False)
+        self.assertEqual(([x['name'] for x in self.sent('screens')['tools']], self.sent('screens')['settings']), (['chime.play'], []))
 
     def test_the_page_gets_a_tools_answer_as_the_result(self):
         h.modules.tick(now=1000)
@@ -400,8 +501,7 @@ class HelperWithModules(unittest.TestCase):
         self.assertEqual(replies[-1]['status'], 'failed')
 
     def test_abilities_are_declared_by_name_alone(self):
-        self.assertEqual([t['name'] for t in h.ABILITIES], ['chime.play', 'screen.wake', 'screen.sleep'])
-        self.assertTrue(all(set(t) == {'name'} for t in h.ABILITIES))
+        self.assertTrue(all(set(t) == {'name'} for t in [h.CHIME] + h.SCREEN_POWER))
 
     def test_streams(self):
         real_f, real_hw = h.feeds_installed, h.hardware
@@ -410,11 +510,11 @@ class HelperWithModules(unittest.TestCase):
             h.hardware = lambda: {'mic': True, 'camera': False}
             self.f.mods['printer'].streams = [{'name': 'printer', 'kind': 'telemetry', 'about': 'x'}]
             h.modules.tick(now=1000)
-            names = [s['name'] for s in h.declared_streams()]
-            self.assertIn('transcript', names)
-            self.assertIn('printer', names)
+            h.tell_modules(self.post, {})
+            self.assertIn('transcript', [s['name'] for s in self.sent('sense')['streams']])
+            self.assertEqual([s['name'] for s in self.sent('printer')['streams']], ['printer'])
             h.hardware = lambda: {'mic': False, 'camera': False}
-            self.assertNotIn('transcript', [s['name'] for s in h.declared_streams()])
+            self.assertNotIn('transcript', [s['name'] for s in h.own_streams()])
         finally:
             h.feeds_installed, h.hardware = real_f, real_hw
 
@@ -477,6 +577,69 @@ class OverTheSocket(unittest.TestCase):
                 host.run('thing', 'eat', {'model': dict(handle, bytes=mh.MAX_FILE + 1)}, fetch=fetch)
         finally:
             mh.RUN_DIR = old
+
+
+class Pictures(unittest.TestCase):
+    """A module's picture for the AI (0.27): from its tool, over its socket, to Kyle before the ack."""
+    JPEG = b'\xff\xd8\xff' + b'x' * 500
+
+    def setUp(self):
+        self.d = write(tempfile.mkdtemp(), 'thing', detect='always')
+        self.m = dm.Module(folder=self.d, state=tempfile.mkdtemp(prefix='dm', dir='/tmp'))
+        self.answer = dm.Picture(self.JPEG, {'on': True})
+        self.m.tool('look', 'A picture')(lambda a: self.answer)
+        self.m.callers.add(getpass.getuser())
+        self.host = mh.Host(lambda op, args: {}, log=lambda *a: None, modules_dir=os.path.dirname(self.d),
+                            call=lambda path, msg, fds=(), timeout=0: self.m.handle(msg, [], 'kyle-helper'))
+        self.host.mods['thing'] = r = mh.Running(self.m.manifest)
+        r.up = True
+
+    def test_it_goes_with_the_answer(self):
+        sent = []
+        v = self.host.run('thing', 'look', {}, picture=lambda b64: sent.append(b64))
+        self.assertEqual((v, base64.b64decode(sent[0])), ({'on': True}, self.JPEG))
+        self.assertEqual(self.host.run('thing', 'look', {}), {'on': True})   # an app on the screen: no picture
+
+    def test_one_that_cant_go_is_a_note(self):
+        self.assertEqual(self.host.run('thing', 'look', {}, picture=lambda b: 'No.'), {'on': True, 'picture_problem': 'No.'})
+        self.answer = dm.Picture(self.JPEG)
+        self.assertEqual(self.host.run('thing', 'look', {}, picture=lambda b: 'No.'), {'value': None, 'picture_problem': 'No.'})
+
+    def test_only_a_jpeg_that_fits(self):
+        for bad in (b'GIF89a', self.JPEG + b'x' * dm.MAX_PICTURE):
+            self.answer = dm.Picture(bad)
+            with self.assertRaises(dm.ToolError):
+                self.host.run('thing', 'look', {})
+
+    def test_the_biggest_fits_the_socket(self):
+        self.answer = dm.Picture(self.JPEG.ljust(dm.MAX_PICTURE, b'x'), {'text': 'x' * (dm.MAX_ANSWER - 100)})
+        path = os.path.join(self.m.state_dir, 'm.sock')
+        threading.Thread(target=dm.serve, args=(path, self.m.handle, {getpass.getuser()}), kwargs={'log': lambda *a: None}, daemon=True).start()
+        for _ in range(100):
+            if os.path.exists(path):
+                break
+            time.sleep(0.01)
+        time.sleep(0.05)
+        self.assertEqual(len(base64.b64decode(dm.call(path, {'op': 'run', 'action': 'look'}, timeout=5)['image'])), dm.MAX_PICTURE)
+
+    def test_the_helper_sends_it_before_the_ack_with_and_without_a_page(self):
+        order, real, cookie, login = [], h.modules, h.screen_cookie, h.current_cookie
+        class Answer:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+        def post(req, timeout=0):
+            b = json.loads(req.data)
+            order.append((req.full_url.rsplit('/', 1)[1], b['command'], req.headers['Cookie'].split('=', 1)[1]))
+            return Answer()
+        opener = h.urllib.request.urlopen
+        try:
+            h.modules, h.urllib.request.urlopen = self.host, post
+            h.screen_cookie, h.current_cookie = (lambda p: None), (lambda: 'sekrit')
+            h.NoPage().run({'id': 'c1', 'module': 'thing', 'action': 'look'}, 'base', lambda r: order.append(r))
+        finally:
+            h.modules, h.urllib.request.urlopen, h.screen_cookie, h.current_cookie = real, opener, cookie, login
+        self.assertEqual(order, [('capture', 'c1', 'sekrit'), {'status': 'done', 'result': {'on': True}}])
 
 
 class TestNotices(unittest.TestCase):
@@ -651,8 +814,12 @@ class StatusCards(unittest.TestCase):
         v.tick(page)
         v.tick(page)  # unchanged: not sent again until 10 s
         self.assertEqual(len(sent), 2)
-        self.assertEqual(sent[0], '(window.KyleStatusApp ? window.KyleStatusApp(null) : false)')
-        self.assertIn('__kylePiStatus({', sent[1])
+        self.assertEqual(sent[0], f'(window.KyleStatusApp ? window.KyleStatusApp({v.PAIRING} ? null : null) : false)')
+        self.assertIn(f'__kylePiStatus({v.PAIRING} ? null : {{', sent[1])  # never over a pairing code
+        alarm = h.StatusView(os.path.join(tempfile.mkdtemp(), 'sv.json'), lambda: [('alarm', {'job': 'a', 'phase': 'running', 'brightness': 40})])
+        rang, said = self.page()
+        alarm.tick(rang)
+        self.assertIn('__kylePiStatus(false ? null : {', said[1])  # an alarm still shows: its Stop is on it
         self.assertNotIn('innerHTML', h.STATUS_JS)  # text only: a module's words are never markup
         clock[0] = 11
         v.tick(page)
@@ -676,14 +843,14 @@ class StatusCards(unittest.TestCase):
             self.assertEqual(v.set_mode('printer', 'takeover', 'print-view'), {'module': 'printer', 'mode': 'takeover', 'app': 'Print view'})
             page, sent = self.page(app_answer=True)
             v.tick(page)
-            payload = json.loads(sent[0][len('(window.KyleStatusApp ? window.KyleStatusApp('):-len(') : false)')])
+            payload = json.loads(sent[0][len(f'(window.KyleStatusApp ? window.KyleStatusApp({v.PAIRING} ? null : '):-len(') : false)')])
             self.assertEqual((payload['module'], payload['status']['pct'], payload['reading'], payload['applet']['base']),
                              ('printer', 10, {'nozzle': {'c': 200}}, '/screen/app/tok/'))
-            self.assertTrue(sent[1].endswith('window.__kylePiStatus(null)'))  # the app shows: the Pi's own view hides
+            self.assertTrue(sent[1].endswith(f'window.__kylePiStatus({v.PAIRING} ? null : null)'))  # the app shows: the Pi's own view hides
             page, sent = self.page(app_answer=False)  # a page without it (or it can't run): the Pi's own view
             clock[0] = 20
             v.tick(page)
-            self.assertIn('__kylePiStatus({', sent[1])
+            self.assertIn('null : {', sent[1])
             clock[0] = 400  # looked up again after 5 min (a new push moves its address)
             v.tick(page)
             self.assertEqual(asked.count('print-view'), 2)
@@ -726,21 +893,14 @@ class HardwareId(unittest.TestCase):
         self.assertNotEqual(a, h.hardware_id(self.serial('10000000abcdef02\0')))
         self.assertNotIn('abcdef01', a)
 
-    def test_paired_again_it_says_its_tools_and_streams_again(self):
+    def test_paired_again_it_says_its_modules_again(self):
         posts, state, cookie = [], {}, ['one']
-        post = lambda b: posts.append(b['type']) or {'ok': True}
-        streams, h.declared_streams = h.declared_streams, lambda: [{'name': 'machine', 'about': 'x'}]
-        h.declare_streams.sent = None
-        try:
-            def tick():
-                self.assertTrue(h.declare_tools(post, state, cookie=lambda: cookie[0]) and h.declare_streams(post=post, cookie=lambda: cookie[0]))
-            tick(); tick()
-            self.assertEqual(posts, ['tools', 'streams'])
-            cookie[0] = 'two'  # the same run of the helper, a new screen to Kyle
-            tick(); tick()
-            self.assertEqual(posts, ['tools', 'streams'] * 2)
-        finally:
-            h.declared_streams, h.declare_streams.sent = streams, None
+        tick = lambda: self.assertTrue(h.tell_modules(lambda b: posts.append(b) or {'ok': True}, state, cookie=lambda: cookie[0], message=lambda: {'modules': []}))
+        tick(); tick()
+        self.assertEqual(len(posts), 1)
+        cookie[0] = 'two'  # the same run of the helper, a new screen to Kyle
+        tick(); tick()
+        self.assertEqual(len(posts), 2)
 
     def test_no_serial_no_id(self):
         for t in ('', '\0', '0000000000000000', 'to be filled in'):
@@ -761,15 +921,20 @@ class HardwareId(unittest.TestCase):
         self.assertEqual(len(posts), 2)
 
     def test_tried_again_until_kyle_has_it(self):
-        state, answer = {}, [0]
-        send = lambda: h.send_hardware('ab' * 32, state, cookie=lambda: 'c', post=lambda b: (answer[0], None))
-        self.assertFalse(send())
-        self.assertEqual(state['wait'], 0)  # out of reach: soon
+        posts, state, answer, cookie, clock = [], {}, [0], ['old'], [100]
+        send = lambda: h.send_hardware('ab' * 32, state, cookie=lambda: cookie[0], post=lambda b: (posts.append(b), (answer[0], None))[1],
+                                       now=lambda: clock[0])
+        self.assertFalse(send() or send())
+        self.assertEqual(len(posts), 2)  # out of reach: soon
         answer[0] = 403
+        self.assertFalse(send() or send())
+        self.assertEqual(len(posts), 3)  # refused: not again for a minute
+        clock[0] += 61
         self.assertFalse(send())
-        self.assertEqual(state['wait'], 60)
-        answer[0] = 200
+        self.assertEqual(len(posts), 4)
+        answer[0], cookie[0] = 200, 'new'  # an old card's cookie was refused, the page has a new one: told at once
         self.assertTrue(send())
+        self.assertEqual(len(posts), 5)
 
 
 if __name__ == '__main__':

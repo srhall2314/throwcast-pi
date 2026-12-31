@@ -2,13 +2,13 @@
   "kyle_app": 1,
   "id": "bird-day",
   "name": "Bird day",
-  "version": "0.2.1",
+  "version": "0.2.3",
   "description": "The last 24 hours as a timeline, midnight to midnight: daylight, night, and each bird the birds module heard at its time, from its log on a board of yours.",
   "design": { "width": 1280, "height": 744 },
   "inputs": ["touch", "remote", "none"],
   "domains": ["img.trykyle.com", "fonts.gstatic.com"],
   "capabilities": {
-    "store": {},
+    "store": { "quota_kb": 1024 },
     "source": {
       "bird_log": { "hosts": ["artifact.instantcontext.ai"], "auth": { "in": "header", "name": "Authorization", "prefix": "Bearer " }, "ttl": 300, "rate": "60/hour" },
       "bird_pictures": { "hosts": ["artifact.instantcontext.ai"], "auth": { "in": "header", "name": "Authorization", "prefix": "Bearer " }, "ttl": 600, "rate": "60/hour" }

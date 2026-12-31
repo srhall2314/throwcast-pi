@@ -1,0 +1,46 @@
+[Unit]
+Description=This Pi's mic, opened once and shared with live listening and the modules, as sense-mic
+After=device-registry.service network.target sound.target
+Wants=device-registry.service
+Before=kyle-pi-helper.service
+
+[Service]
+# Its own user (0.26): it hears the room and holds the remote mic's key, so it does nothing else. sense_mic.py says who
+# may listen. It reaches the home network, for a remote mic, and nothing beyond it.
+User=sense-mic
+Group=sense-mic
+SupplementaryGroups=audio
+EnvironmentFile=-/etc/kyle-screen.conf
+ExecStart=/usr/bin/python3 /usr/local/share/kyle-pi/sense_mic.py
+Restart=always
+RestartSec=3
+StateDirectory=sense-mic
+StateDirectoryMode=0700
+RuntimeDirectory=sense-mic
+RuntimeDirectoryMode=0755
+Environment=PYTHONDONTWRITEBYTECODE=1
+IPAddressAllow=multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_INET
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=char-alsa rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

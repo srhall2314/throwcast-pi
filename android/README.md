@@ -1,6 +1,6 @@
 # Android client
 
-`ai.instantcontext.kyle.frame` 0.10, about 300 KB: one activity, a full-screen WebView on `/screen`. For photo frames, where it's their Home, and Android tablets.
+`ai.instantcontext.kyle.frame` 0.11.1, about 300 KB: one activity, a full-screen WebView on `/screen`. For photo frames, where it's their Home, Android tablets, and Android TV (its own build: [Android TV](#android-tv)).
 - The server is `Server.ORIGIN` (`src/.../frame/Server.java`), the one place its address is written down; the page and updates (`/screen/clients`) both use it. A frame keeps its pairing secret apart from the cookie, so it moves as the same screen when a release changes it.
 - It keeps the screen on and hides the system bars. Menu (on a remote) or R (on a keyboard) reloads.
 - Back and the D-pad don't move anything on the page. In a live session (an agent holding the screen) Back ends it, and the D-pad's presses go to the agent.
@@ -36,7 +36,8 @@ In a live session (an agent holding the screen) the screen listens, looks and re
 As the Pi 0.10 and Kyle Screens 0.7.1: the owner's AI, holding live sessions on this screen and another, can route a stream between them (`live.route`). On Android the screen page does the WebRTC itself, in the WebView, as Kyle Screens' page does; the app gives it what it needs. Logs: `adb logcat -s KyleLive KyleFeeds`.
 
 - **Showing a route:** routed video plays in the page over the live stage, and data streams in its telemetry panel. WebView 91 and 106 both play the Pi's H.264. `live.look` draws the WebView in software, which leaves a playing video black, so each video's current frame goes over it as a picture for the shot (`SNAP_VIDEOS` in `HomeActivity`); the log line says what each video was doing.
-- **Device streams:** at a session's start the screen declares `room`, `machine` and, with a mic, `waveform` (POST `/screen/action` type `streams`, fields chosen from what this device can read), then sends each reading as two stream items, room and machine (live input kind `stream`), with the Mac's names (`cpu_pct`, `memory_pct`, `battery_pct`). A Kyle that refuses the declaration gets the old kind `sense`.
+- **What Kyle knows of the screen (0.11):** its parts and their streams, in one message, as the Pi sends (POST `/screen/action` type `modules`, protocol 1.7, `feeds/ModulesMessage.java`): `machine` in base; `room` and, with a mic, `transcript` and `waveform` in sense. It goes up at start, when the screen is connected again, and at a session's start. Fields are chosen from what this device can read.
+- **Device streams:** in a session the screen sends each reading as two stream items, room and machine (live input kind `stream`), with the Mac's names (`cpu_pct`, `memory_pct`, `battery_pct`). If Kyle doesn't take the message, the readings go up as the old kind `sense`.
 - **Sending a route:** the user agent says `publish`; `KyleNative` answers `live.publish` with `unavailable`, so the page uses its own path:
   - `machine` and `room`: from `sense.now` twice a second (any device: a frame with no mic or camera sends `machine`).
   - `waveform`: `mic.wave { on }` pushes 30 frames a second of 64 peaks (0–100) and rms to `window.__kyleWave` while the mic listens (`feeds/Wave.java`, as the Mac's WaveTap). Levels only, never audio.
@@ -58,13 +59,21 @@ The app updates itself (`Updater.java`), as the Pi does. A few minutes after it 
 - **One press, on any other.** Android asks on the screen, and someone taps Install.
 
 
+## Android TV
+
+`./build.sh tv` makes `build/tv/kyle-tv.apk`: the same app, without `CATEGORY_HOME` in its manifest. Some TV sticks don't allow another Home: the TiVo Stream 4K (Android 12) uninstalls any app that can be one, about a second after `adb install` says Success. Never put the frames' build on a TV.
+
+- **Updates:** on a TV (`android.software.leanback`) the app reads `/screen/clients/android-tv.json`, which `release.sh` writes next to `android.json`, with the same version. A TV has a Google account on it, so it can't be device owner: someone presses Install.
+- **Google Play Protect** may stop the install with "Unsafe app blocked", because the app targets an older Android. More details, then Install anyway.
+- **Opening:** from the TV's apps row, or at start with the permission under [Starting by itself](#starting-by-itself).
+
 ## Build
 
 ```bash
 ./build.sh
 ```
 
-This needs a JDK (17) and the Android command-line tools, with `platforms;android-23` and `build-tools;34.0.0`. Set `ANDROID_HOME` to their folder. There's no Gradle. The first build downloads the speech engine's jars into `.deps/` (about 60 MB, the `.aar` for its `classes.jar`). Output: `build/kyle-frame.apk`.
+This needs a JDK (17) and the Android command-line tools, with `platforms;android-23` and `build-tools;34.0.0`. Set `ANDROID_HOME` to their folder. There's no Gradle. The first build downloads the speech engine's jars into `.deps/` (about 60 MB, the `.aar` for its `classes.jar`). Output: `build/kyle-frame.apk`, or `build/tv/kyle-tv.apk` with `./build.sh tv`.
 
 **Signing:** without our release key, `build.sh` makes a key of your own the first time (`~/.android/throwcast-dev.keystore`) and signs with it. Android won't put your build over ours, or ours over yours: uninstall one first. Your build keeps looking for our updates, which Android then refuses, so raise `versionCode` in `AndroidManifest.xml` above ours.
 

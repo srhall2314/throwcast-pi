@@ -3,7 +3,7 @@
 Chromium in kiosk mode under `cage` (a one-app Wayland compositor), started by systemd at boot, plus a small helper of ours beside it.
 
 - 0.16 (Kyle device protocol, section 15): the helper declares `chime.play`, `screen.wake` and `screen.sleep` as tools (by name alone; Kyle's contract applies) instead of the chime and screen user-agent tokens, and a `transcript` stream (kind transcript) when it has a mic. Mic lines go up as that stream's items, read as "room: …".
-- `kyle-kiosk` starts Chromium. It adds our client token to the user agent (`KyleClient/0.16.0 (pi; remote; capture; client; restart; wifi; apps; clock; …)`, with our version from `/usr/local/share/kyle-pi/VERSION` and Chromium's real version read at each start) and opens the debugging port on 127.0.0.1 only.
+- `kyle-kiosk` starts Chromium. It adds our client token to the user agent (`KyleClient/0.28.1 (pi; touch; mic; sense; capture; client; restart; wifi; rotate; settings; apps; clock)`: `touch` when a touchscreen is attached as it starts, else `remote`; with our version from `/usr/local/share/kyle-pi/VERSION` and Chromium's real version read at each start) and opens the debugging port on 127.0.0.1 only.
 - `kyle-pi-helper` (Python, standard library only) talks to Chromium over that port:
   - a watchdog that restarts `kyle-screen` when the page hasn't answered for 20 s (an agent's live drawing stuck in a loop);
   - the page's native bridge (`window.KyleNative`), with what the Android app 0.6 has:
@@ -11,7 +11,7 @@ Chromium in kiosk mode under `cage` (a one-app Wayland compositor), started by s
     - `chime.play`: the Android app's three sounds (chime, alert, soft), made by the helper and played with `aplay` on the HDMI port the monitor is on (`KYLE_AUDIO_DEVICE` in `kyle-screen.conf` overrides it);
     - `screen.sleep` and `screen.wake`: a black cover over the page, and the monitor's brightness to 0 over DDC/CI (`ddcutil`) when the monitor answers. A ribbon-cable (DSI) panel's own backlight is used instead where there is one (`/sys/class/backlight`, set by `kyle-pi-root`). The brightness before is kept in `/var/lib/kyle-pi/brightness`. Cage can't switch off its only output (`wlr-randr --off` is accepted and ignored; it has no output power protocol). A restarted helper leaves a dimmed or dark screen so until the page says how bright (0.22.2), and wakes it after a minute if the page stays silent;
   - `client.update`: starts `kyle-update.service` (below);
-  - a boot retry: on Chromium's error page (Wi-Fi not up yet, or the server down), it opens the screen again every 15 s.
+  - a boot retry: while Kyle can't load (Wi-Fi not up yet, or the server down), the Pi's own "Starting" page shows (`starting.html`, 0.28.1), not Chromium's offline one. The helper opens the screen once Kyle answers, or the Wi-Fi page after 45 s (8 s on a new Pi with no network).
 
 Where `install.sh` puts the files:
 - `kyle-screen.service`, `kyle-pi-helper.service`, `kyle-update.service` and `kyle-update.timer` go in `/etc/systemd/system/`.
@@ -24,10 +24,16 @@ Where `install.sh` puts the files:
 The core knows no device. Each device driver is a module: a folder in `/opt/device-modules/<name>/` with a `module.json` and a program in any language, which core updates never touch. See `../modules/README.md` for how to write one.
 
 - The helper's loader (`module_host.py`) reads every `module.json` every 5 s and looks at the USB devices plugged in. A module whose hardware is there is started as `device-module@<name>` (user `dm-<name>`, the groups and network its manifest asks for; `kyle-pi-root` makes the user, installs its `packages` and writes the unit's drop-in). Unplugged for 30 s and not busy: stopped.
-- Its tools join the Pi's declaration (with `protocol` 1.2 and `modules: [{name, version, title, about, instructions}]`), `device_action` calls reach it by its name, its readings go up as its streams in a live session, and its notices go to the owner's Inbox.
-- Ours are signed with the module key (`module_signers`, not the core key) and listed in a catalog Kyle serves at `/screen/modules/modules.json`. `device-module update` (run by `kyle-update`, and when new USB hardware appears that no module claims) installs ours for the hardware plugged in, and updates installed ones when the catalog has newer versions, never while busy. A module someone put in the folder themselves is local: never updated or replaced.
+- The Pi sends Kyle one `modules` message (protocol 1.6, 0.25): `base`, `screens` and `sense`, which are its own, then each module with its tools, streams, settings, who signed it and what it shares. `device_action` calls reach it by its name, its readings go up as its streams in a live session, and its notices go to the owner's Inbox.
+- Ours are signed with the module key (`module_signers`, not the core key) and listed in a catalog, `modules.json`, in the public repo's latest release. `device-module update` (run by `kyle-update`, and when new USB hardware appears that no module claims) installs ours for the hardware plugged in, and updates installed ones when the catalog has newer versions, never while busy. A module someone put in the folder themselves, or one of ours that was changed by hand, is local: never updated or replaced.
+- At install and before each start, `device-module verify <name>` (as root) checks the folder against the checksum taken at install, and writes who signed it to `/run/device-signed/<name>.json` (0.25). A module installed before 0.25 counts as not signed until `device-module update` installs it again.
+- `device-registry` keeps the values modules share (0.25, `device_registry.py`; `../modules/README.md`, Shared items), in `/var/lib/device-registry`. A reset erases them.
 - On the Pi: `device-module list`, `device-module check <folder>`, `sudo device-module reload`, `device-module logs <name>`.
 - 0.17 removes the 0.15 printer service (`kyle-pi-printer`, user `kyle-printer`) and its state; the printer is the `printer` module now.
+
+## Its own connection to Kyle (0.25)
+
+The helper keeps its own copy of the screen's cookie (`/var/lib/kyle-pi/screen/login`, 0600) and its own event stream (`/screen/events?part=base`). Commands that need no screen come that way: modules, settings, shared items, updates, restart. So a paired Pi works with no monitor plugged in, and tells Kyle that it has no screen. Commands that need the screen still go to the page. Pairing still needs a screen, to show the code.
 
 ## Users and services (0.15)
 
@@ -36,7 +42,9 @@ Since 0.15 nothing of the screen runs as root but one small service, and nothing
 | Service | User | Does |
 |---|---|---|
 | `kyle-screen` | `kyle` (no sudo, no password, no shell, `DenyUsers` in SSH) | Chromium under cage |
-| `kyle-pi-helper` | `kyle-helper` (audio, video, input, i2c) | the bridge, source proxy and keys, mic, camera, publisher, watchdog |
+| `kyle-pi-helper` | `kyle-helper` (audio, video, input, i2c) | the bridge, source proxy and keys, speech to text, camera, publisher, watchdog |
+| `device-registry` | `kyle-registry` (no network) | the values device modules share |
+| `sense-mic` | `sense-mic` (audio; the home network only) | opens the mic once and shares it; pairs a remote mic |
 | `kyle-pi-root` | root | Wi-Fi, time zone, restart and reset, starting an update, restarting the kiosk, the slicer sandbox |
 
 - They talk over Unix sockets (`kyle_ipc.py`): one JSON line each way. Each service checks who called with `SO_PEERCRED` and answers only its own callers: the root service takes screen actions from `kyle-helper` and `sandbox` alone from a device module's user (`dm-<name>`); a module answers `kyle-helper` and root alone.
@@ -48,8 +56,9 @@ Since 0.15 nothing of the screen runs as root but one small service, and nothing
 
 Pis update themselves. `kyle-update.timer` runs `kyle-update` 10 minutes after boot, then every 6 hours; the `client.update` action (`device_action`) runs it at once.
 
-- It reads `/screen/clients/pi.json` on the Kyle server (`KYLE_UPDATE_URL` in `kyle-screen.conf` overrides the folder). If the version there is newer than `/usr/local/share/kyle-pi/VERSION`, it downloads the tarball and its signature.
+- It reads `pi.json` in the latest release of [the public repo](https://github.com/srhall2314/throwcast-pi/releases/latest) (0.28.1; before, on Kyle's server). `KYLE_UPDATE_URL` in `kyle-screen.conf` overrides the folder, for modules too. If the version there is newer than `/usr/local/share/kyle-pi/VERSION`, it downloads the tarball and its signature.
 - It installs only a release signed with our Pi release key, checked against `allowed_signers` (installed in `/usr/local/share/kyle-pi/`), and only if the version inside matches. Then it runs the release's own `install.sh`, which restarts the helper and the kiosk. The screen keeps its cookie, so it comes back as the same screen.
+- `KYLE_UPDATES=off` in `/etc/kyle-screen.conf` stops the timer's checks, for the client and its modules (0.28.1). `client.update` and `sudo kyle-update` still update.
 - Logs: `journalctl -u kyle-update`.
 
 ### Wi-Fi country (0.24)
@@ -88,9 +97,10 @@ The Pi runs layer 2 apps ([the app guide](https://artifact.instantcontext.ai/app
 
 ## Mic, camera and readings (0.9)
 
-In a live session the Pi listens, looks and reports, as Kyle Screens on a Mac 0.6 does, through the same modules and the same buttons on the screen: the page starts them with the session over `KyleNative` (modules `mic`, `camera`, `sense`), and the helper sends what they find to Kyle as live input (`speech`, `mic`, `camera`, `sense`), as the screen. Any USB webcam or mic works (a Logitech C270 is both); plugging one in or out restarts the kiosk between sessions so Kyle hears what the Pi has (`mic` and `camera` in the user agent only when they're there; `sense` always).
+In a live session the Pi listens, looks and reports, as Kyle Screens on a Mac 0.6 does, through the same modules and the same buttons on the screen: the page starts them with the session over `KyleNative` (modules `mic`, `camera`, `sense`), and the helper sends what they find to Kyle as live input (`speech`, `mic`, `camera`, `sense`), as the screen. Any USB webcam or mic works (a Logitech C270 is both); plugging a camera in or out restarts the kiosk between sessions so Kyle hears what the Pi has (`camera` in the user agent only when it's there). A mic that comes or goes restarts nothing (0.26): the `modules` message says whether there is one, by its `transcript` stream.
 
-- **Mic:** on with every live session; the Listening/Muted button mutes it, and muting stops it (nothing records). Speech becomes text on the Pi: Silero VAD cuts utterances and Moonshine tiny (English, int8) writes each, through sherpa-onnx. Only lines go up, with the session (so `live.listen` from another screen works too), plus the level bars on the button. The capture device is the first USB card that records (`KYLE_MIC_DEVICE` overrides).
+- **Mic:** on with every live session; the Listening/Muted button mutes it, and muting stops it (nothing records). Speech becomes text on the Pi: Silero VAD cuts utterances and Moonshine tiny (English, int8) writes each, through sherpa-onnx. Only lines go up, with the session (so `live.listen` from another screen works too), plus the level bars on the button. The sound comes from `sense-mic`, below.
+- **One mic, shared (0.26, `sense_mic.py`):** the service opens the mic only while someone listens, and gives everyone the same 48 kHz sound over a socket. Live listening and signed modules (birds) may listen at once; an unsigned module can't. It's the best USB mic plugged in (`KYLE_MIC_DEVICE` overrides), or a [remote mic](../remote) on the home network, which one Pi pairs with. The owner picks it on the Settings page (Mic), on the Kyle account page, or through their AI (`sense.mic`). A remote mic is heard in a live session only while **Live listening** is on for it; the service itself refuses otherwise. Modules find the socket in the registry, at `tc.sense/mic`. A reset lets the remote mic go.
 - **Camera:** on with every live session; the Camera button turns it off (the camera closes, its light goes out). `live.look` with `source: "camera"` takes a still (≤1280 px) and the button flashes. Every 10 s OpenCV counts faces and people and reads the light, on the Pi; frames never leave it otherwise. `screen.look` never uses it. The camera is the first USB video node (`KYLE_CAMERA_DEVICE` overrides).
 - **Sense:** room (sound level in dBFS, talking, people, faces, light, mic and camera state) and the Pi (temperature and a thermal state, undervoltage and throttling from the firmware, CPU, memory, display asleep, network and Wi-Fi signal, uptime), every 5 s, sent when something changes and at least every minute.
 - `kyle-pi-feeds` does the listening and looking, one process per feed, in its own venv (`/usr/local/share/kyle-pi/feeds`: sherpa-onnx from pip over Debian's numpy and OpenCV, and the models, about 120 MB, which `install.sh` fetches once). The helper stays standard library only.

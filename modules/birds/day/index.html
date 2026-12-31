@@ -14,7 +14,7 @@ h1 { font: 800 46px/1.1 Fraunces, serif }
 svg, #birds { position: absolute; left: 0; top: 0 }
 .bird { position: absolute; width: 94px; text-align: center; font-size: 12.5px; line-height: 14px; font-weight: 500 }
 .long { font-size: 11px }
-.bird canvas, .bird i { display: block; margin: 0 auto 3px; border-radius: 12px; background: #fbf3e0 }
+.bird img, .bird i { display: block; margin: 0 auto 3px; border-radius: 12px; background: #fbf3e0 }
 </style>
 </head>
 <body>
@@ -102,43 +102,73 @@ function readPictures(notes) {
 }
 const pictureOf = (b) => pictures[b.sci] || pictures[b.name];
 
-// Kept in plain memory, not on the graphics chip: on a photo frame's old browser (WebView 106) the small ones came out blank.
-const pen = (canvas) => canvas.getContext('2d', { willReadFrequently: true });
+// Each picture is cut to a small square once, and the square is kept in the store: the plates are far larger than a face
+// here, and a slide starts afresh every turn, so it would load and shrink them all again each time it comes up.
+const SIDE = 180, KEEP = 900 * 1024;   // the store holds 1 MB, with the birds in it too
+let squares = {}, unsaved = 0;
+const keyOf = ({ url, crop }) => url + (crop || '');
+function cut({ url, crop }) {
+  return new Promise((done) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';   // else the canvas can't be read back
+    img.onload = () => {
+      const [x, y, w, h] = (crop || [0, 0, 100, 100]).map((n, i) => n / 100 * (i % 2 ? img.naturalHeight : img.naturalWidth));
+      // A wide picture is shown whole, above and below it paper: cut square, its bird would lose its head.
+      const side = w > h * 1.5 ? w : Math.min(w, h), top = side > h ? (h - side) / 2 : (h - side) * 0.15;
+      const c = Object.assign(document.createElement('canvas'), { width: SIDE, height: SIDE });
+      // In plain memory, not on the graphics chip: on a photo frame's old browser (WebView 106) small ones came out blank.
+      const g = c.getContext('2d', { willReadFrequently: true });
+      g.fillStyle = '#fbf3e0';
+      g.fillRect(0, 0, SIDE, SIDE);
+      g.imageSmoothingQuality = 'high';
+      g.drawImage(img, x + (w - side) / 2, y + top, side, side, 0, 0, SIDE, SIDE);
+      try { done(c.toDataURL('image/jpeg', 0.82)); } catch (e) { done(null); }
+    };
+    img.onerror = () => done(null);
+    img.src = url;
+  });
+}
 
-// Each picture is cut to a small square once and kept: the plates are far larger than a face on the dial.
-const small = new Map();
-function square({ url, crop }) {
-  const key = url + (crop || '');
-  if (!small.has(key)) {
-    small.set(key, new Promise((done) => {
-      const img = new Image();
-      img.onload = () => {
-        const [x, y, w, h] = (crop || [0, 0, 100, 100]).map((n, i) => n / 100 * (i % 2 ? img.naturalHeight : img.naturalWidth));
-        // A wide picture is shown whole, above and below it paper: cut square, its bird would lose its head.
-        const side = w > h * 1.5 ? w : Math.min(w, h), top = side > h ? (h - side) / 2 : (h - side) * 0.15;
-        const c = Object.assign(document.createElement('canvas'), { width: 180, height: 180 });
-        const g = pen(c);
-        g.imageSmoothingQuality = 'high';
-        g.drawImage(img, x + (w - side) / 2, y + top, side, side, 0, 0, 180, 180);
-        done(c);
-      };
-      img.onerror = () => { small.delete(key); done(null); };
-      img.src = url;
-    }));
-  }
-  return small.get(key);
+function face(src, side) {
+  const img = Object.assign(new Image(), { alt: '', decoding: 'sync', src });
+  img.style.width = img.style.height = side + 'px';
+  return img;
 }
 
 // Two pictures at a time: the plates are large, and a photo frame has little memory.
 let busy = 0;
-const waiting = [];
-async function put(canvas, picture) {
-  if (busy >= 2) await new Promise((go) => waiting.push(go));
-  busy++;
-  const from = await square(picture);
-  if (from && canvas.isConnected) pen(canvas).drawImage(from, 0, 0);
-  busy--;
-  if (waiting.length) waiting.shift()();
+const wanted = new Map();   // key -> picture, for the birds on the screen without a square yet
+function cutNext() {
+  while (busy < 2 && wanted.size) {
+    const [key, picture] = wanted.entries().next().value;
+    wanted.delete(key);
+    busy++;
+    cut(picture).then((src) => {
+      busy--;
+      if (src) {
+        squares[key] = src;
+        unsaved++;
+        for (const box of document.querySelectorAll('.bird i')) if (box.dataset.key === key) box.replaceWith(face(src, parseFloat(box.style.width)));
+      } else drawn = '';   // the next minute tries again
+      cutNext();
+      if (!busy || unsaved >= 4) keepSquares();   // as it goes: on a slow frame the turn can end before the last one
+    });
+  }
+}
+
+// The squares of the birds here now, the last heard first, as many as fit.
+let store = null;
+function keepSquares() {
+  if (!store || !unsaved) return;
+  unsaved = 0;
+  const mine = {};
+  let size = 0;
+  for (const b of lastDay(birds, new Date())) {
+    const p = pictureOf(b), key = p && keyOf(p);
+    if (!key || !squares[key] || mine[key] || (size += squares[key].length + key.length) > KEEP) continue;
+    mine[key] = squares[key];
+  }
+  store.set('squares', mine).catch(() => {});
 }
 
 // Midnight to midnight, left to right. Few birds call at night, so daylight gets the wider part, about 70%, in the middle.
@@ -212,13 +242,14 @@ function draw() {
   const now = new Date(), heard = lastDay(birds, now), s = sun(now), at = scale(s);
   fit();
   drawBar(now, heard, s, at);
-  const key = JSON.stringify([loaded, heard, heard.map(pictureOf)]);
+  const key = JSON.stringify([heard.length ? 0 : loaded, heard, heard.map(pictureOf)]);
   if (key === drawn) return;
   drawn = key;
   const times = heard.reduce((n, b) => n + b.visits, 0);
   $('h1').textContent = heard.length ? heard.length + ' species' : loaded ? 'No birds yet' : '';
   $('#sub').textContent = heard.length ? `heard ${times === 1 ? 'once' : times + ' times'} in the last 24 hours` : loaded ? 'in the last 24 hours' : '';
-  $('#birds').textContent = '';
+  const all = document.createDocumentFragment();
+  wanted.clear();
   // Fewer rows, larger pictures.
   const cols = places(heard, at), floor = BAR - RAYS, rows = Math.max(4, ...cols.map((c) => c.length));
   const cell = (floor - TOP) / rows, side = Math.min(86, Math.floor(cell - 34));
@@ -227,12 +258,14 @@ function draw() {
     div.className = /[^ ]{14}/.test(b.name) ? 'bird long' : 'bird';
     div.style.left = LEFT + (c + 0.5) * WIDTH / COLUMNS - 47 + 'px';
     div.style.top = floor - (row + 1) * cell + 'px';
-    const pic = p ? Object.assign(document.createElement('canvas'), { width: 180, height: 180 }) : el('i');
-    pic.style.width = pic.style.height = side + 'px';
+    const src = p && squares[keyOf(p)], pic = src ? face(src, side) : el('i');
+    if (!src) pic.style.width = pic.style.height = side + 'px';
+    if (p && !src) { pic.dataset.key = keyOf(p); wanted.set(keyOf(p), p); }
     div.append(pic, el('span', b.name.replace(/-/g, '-\u2060')));
-    $('#birds').appendChild(div);
-    if (p) put(pic, p);
+    all.appendChild(div);
   }));
+  $('#birds').replaceChildren(all);
+  cutNext();
 }
 
 // A frame that loads behind something else can have no size yet: that is never a scale, and every draw looks again.
@@ -246,8 +279,10 @@ function fit() {
   addEventListener('resize', fit);
   new ResizeObserver(fit).observe(document.documentElement);
   try { config = await (await fetch('config.json')).json(); } catch (e) { /* no place: no sunrise or sunset */ }
-  const store = await use('store'), source = await use('source');
-  const kept = store && await store.get('last').catch(() => null);
+  store = await use('store');
+  const source = await use('source');
+  const [kept, cuts] = store ? await Promise.all(['last', 'squares'].map((k) => store.get(k).catch(() => null))) : [];
+  if (cuts) squares = cuts;
   if (kept) { birds = kept.birds || []; pictures = kept.pictures || {}; }
   draw();
   (function tick() { setTimeout(() => { draw(); tick(); }, 60000 - Date.now() % 60000 + 50); })();

@@ -25,6 +25,7 @@ public class FeedsTest {
         streams();
         leased();
         wave();
+        modules();
         System.out.println("feeds: " + passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);
     }
@@ -255,5 +256,34 @@ public class FeedsTest {
         check("wave: about 30 frames a second", frames.size() >= 29 && frames.size() <= 31);
         check("wave: 64 peaks, seq from 1", frames.get(0).startsWith("{\"seq\":1,\"peaks\":[") && frames.get(0).split(",").length == 66);
         check("wave: half scale is about 89", Wave.scale(0.5) == 89 && Wave.scale(0) == 0 && Wave.scale(1) == 100);
+    }
+
+    static void modules() throws Exception {
+        org.json.JSONArray streams = new org.json.JSONArray("[{\"name\":\"room\",\"about\":\"a\"},{\"name\":\"machine\",\"about\":\"b\"},{\"name\":\"waveform\",\"about\":\"c\"}]");
+        final JSONObject m = ModulesMessage.of("0.11.0", true, streams);
+        org.json.JSONArray parts = m.getJSONArray("modules");
+        check("modules: protocol 1.7, base, screens and sense", "modules".equals(m.getString("type")) && "1.7".equals(m.getString("protocol")) && parts.length() == 3
+                && "base".equals(parts.getJSONObject(0).getString("name")) && "screens".equals(parts.getJSONObject(1).getString("name")) && "sense".equals(parts.getJSONObject(2).getString("name")));
+        check("modules: machine is the device's own", parts.getJSONObject(0).getJSONArray("streams").length() == 1 && "machine".equals(parts.getJSONObject(0).getJSONArray("streams").getJSONObject(0).getString("name")));
+        org.json.JSONArray s = parts.getJSONObject(2).getJSONArray("streams");
+        check("modules: a mic is a transcript stream, with room and waveform", s.length() == 3 && "transcript".equals(s.getJSONObject(0).getString("kind")) && "room".equals(s.getJSONObject(1).getString("name")));
+        check("modules: no mic, no transcript", !ModulesMessage.of("0.11.0", false, streams).toString().contains("transcript"));
+
+        final String[] cookie = { null };
+        final boolean[] takes = { false };
+        final int[] sent = { 0 };
+        ModulesMessage t = new ModulesMessage(new ModulesMessage.Screen() {
+            public String cookie() { return cookie[0]; }
+            public JSONObject message() { return m; }
+            public JSONObject send(JSONObject x) { sent[0]++; return takes[0] ? new JSONObject() : null; }
+        }, new Sense.Log() { public void line(String l) { } });
+        check("modules: nothing before there's a cookie", !t.tellOnce() && sent[0] == 0);
+        cookie[0] = "a";
+        check("modules: tried again until Kyle takes it", !t.tellOnce() && !t.tellOnce() && sent[0] == 2);
+        takes[0] = true;
+        check("modules: then once", t.tellOnce() && t.tellOnce() && sent[0] == 3);
+        check("modules: again at a session's start", t.tell() && sent[0] == 4);
+        cookie[0] = "b";
+        check("modules: again when it's connected again", t.tellOnce() && t.tellOnce() && sent[0] == 5);
     }
 }

@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dir: [pi, modules/relay, modules/printer, modules/birds, modules/alarm]
+        dir: [pi, modules/relay, modules/printer, modules/birds, modules/alarm, modules/hue, modules/androidtv, modules/print_queue, remote]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5

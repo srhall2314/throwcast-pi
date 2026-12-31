@@ -243,10 +243,22 @@ class Files(unittest.TestCase):
         self.wait_for(calls, start)
         self.assertNotIn(start, calls)
         self.assertEqual(os.listdir(r.files_dir(self.name)), [])
-        # Not fetched again for an hour.
+        # Not fetched again for 5 minutes at first.
         run2, calls2 = self.fake(self.GOOD)
         self.assertEqual(r.module_start(self.name, run=run2), {'state': 'files_failed'})
         self.assertFalse(any('/usr/bin/curl' in c for c in calls2))
+
+    def test_failed_files_wait_longer_each_time(self):
+        for times, wait in ((1, 300), (2, 900), (3, 2700), (4, 3600), (9, 3600)):
+            for since, state in ((wait - 5, 'files_failed'), (wait + 5, 'installing')):
+                r.FILES_FAILED[self.name] = (time.time() - since, times)
+                run, calls = self.fake(b'model weightz\n')
+                self.assertEqual(r.module_start(self.name, run=run), {'state': state}, (times, since))
+                for _ in range(200):
+                    if self.name not in r.INSTALLING:
+                        break
+                    time.sleep(0.01)
+            self.assertEqual(r.FILES_FAILED[self.name][1], times + 1)
 
     def test_an_optional_file_never_holds_the_module_up(self):
         module(self.name, files=[{'name': 'birds.wav', 'url': 'https://example.org/b', 'bytes': len(self.GOOD), 'sha256': self.sha, 'optional': True}])

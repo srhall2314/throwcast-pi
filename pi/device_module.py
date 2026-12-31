@@ -22,18 +22,23 @@ written in Python, everything the socket needs:
     m.keeps_rows('One row per job.', [{'key': 'minutes', 'type': 'number', 'about': 'How long it took'}])
     m.row('job7', time.time(), {'minutes': 12})       # its log: saved on a Kyle board, if the owner chose one
     m.notice('job7.finished', 'finished', 'Job finished', 'It took 12 min.')   # once, to the owner's Inbox
+    m.shared.set('speed', {'pct': 40})                # a small value kept by the Pi; other modules can read it if
+    m.shared.get('tc.birds/place')                    # its level lets them (0.25, class Shared)
+    # A tool may answer with a picture for the AI: return dm.Picture(jpeg_bytes, {'state': 'idle'})   (0.27)
     m.serve()
 
 The socket (any language can serve it; the Pi only ever calls, it never listens to the module):
 
     hello                 {contract, name, version, title, about, instructions, tools, streams, rows}
-    run {action, args}    {ok: true, value} or {ok: false, code, error}
+    run {action, args}    {ok: true, value, image?} or {ok: false, code, error}; image is a base64 JPEG for the AI (0.27)
     state                 {busy, rev, reading}; rev changes when tools or streams change (the Pi asks hello again)
     outbox                [{id, event, notice: {title, body, urgency}}], kept by the module until outbox.done
     outbox.done {ids}     the Pi has them (it keeps them until Kyle has them)
     rows                  [{key, rev, at, fields}], kept by the module until rows.done; the same key again replaces it
     rows.done {revs}      {key: rev} the Pi saved; a row changed since (another rev) stays
     dismissed {job}       a person tapped the module's status card away (0.23; a module without it answers an error)
+    shared.changed {names}  items this module reads changed: read them again (0.25; no names: any of them may have)
+    shared.check {name, value}  may the owner's AI save this value? {ok: true}, or {ok: false, error} saying why not
     stop                  make the thing safe (heaters off, motors off); the Pi stops the process after
 
 Every tool a module declares is named "<name>.<action>". Its args use Kyle's device tool shape (type, description,
@@ -58,7 +63,7 @@ differs on every Pi.
 A sandbox job runs a program from the manifest as a throwaway user with no network, on open files the module hands
 over (Module.sandbox): for untrusted input to a big program (a slicer on a downloaded model).
 """
-import grp, json, os, pwd, re, socket, struct, sys, threading, time
+import base64, grp, hashlib, json, os, pwd, re, socket, stat, struct, sys, threading, time
 
 CONTRACT = 1
 MODULES_DIR = os.environ.get('DEVICE_MODULES_DIR', '/opt/device-modules')
@@ -76,9 +81,12 @@ NETWORK = ('none', 'lan', 'internet')
 ABOUT_MAX, INSTRUCTIONS_MAX = 200, 2000     # a module's own words for an AI (protocol 1.2)
 # Names the Pi's core and Kyle use for their own abilities: a module can't take them.
 RESERVED = {'app', 'wifi', 'mic', 'camera', 'sense', 'chime', 'screen', 'clock', 'client', 'live', 'publish', 'deck',
-            'capture', 'view', 'presenter', 'sous_chef', 'restart', 'modules', 'transcript', 'machine', 'room', 'status'}
+            'capture', 'view', 'presenter', 'sous_chef', 'restart', 'modules', 'transcript', 'machine', 'room', 'status',
+            'tc', 'tcx', 'home', 'shared', 'base', 'screens', 'all', 'display', 'code', 'settings', 'remote'}
+TOOLS_WARN, TOOLS_MAX, STREAMS_MAX = 32, 64, 16   # one module's: many to read at 32, the rest refused past 64 (1.6)
 MAX_ANSWER = 16 * 1024
 MAX_MSG = 256 * 1024
+MAX_PICTURE = 180 * 1024    # a tool's picture (a JPEG), which goes in one message as base64
 MAX_FDS = 4
 
 
@@ -95,7 +103,7 @@ def read_settings(v):
     tool <name>.settings answers {} with the values by key, and {key: value} sets one. Types: number (a slider: min, max,
     step, unit, and try: an action a "Play it" button runs with {key: the slider's value}), choice (2-4 buttons), switch
     (on or off), button (runs action), view (how the screen shows the module's long job: the status view), info (a
-    value shown, never set). Checked: a list, or ManifestError."""
+    value shown, never set). about: a line that explains it, where there's room (the website). Checked: a list, or ManifestError."""
     if not isinstance(v, list) or len(v) > MAX_SETTINGS:
         raise ManifestError(f'settings is a list of up to {MAX_SETTINGS}.')
     out, keys = [], set()
@@ -108,6 +116,12 @@ def read_settings(v):
         if not isinstance(label, str) or not 0 < len(label.strip()) <= 24:
             raise ManifestError(f'{at}.label is a few words, up to 24 characters.')
         item = {'type': t, 'label': label.strip()}
+        about = s.get('about')
+        if about is not None:
+            if not isinstance(about, str) or len(about.strip()) > ABOUT_MAX:
+                raise ManifestError(f'{at}.about is a line of up to {ABOUT_MAX} characters.')
+            if about.strip():
+                item['about'] = ' '.join(about.split())
         if t == 'button':
             if not isinstance(s.get('action'), str) or not NAME.match(s['action']):
                 raise ManifestError(f'{at}.action is one of this module\'s actions, which the button runs.')
@@ -235,6 +249,86 @@ def read_manifest(folder):
             'screen': sorted(set(screen)),
             'settings': read_settings(m['settings']) if m.get('settings') is not None else [],
             'files': clean}
+
+
+# ---- signed or not (0.25). The installer keeps a checksum of each signed module's whole folder; every start compares it.
+# Anything changed by hand makes the module unsigned, whatever its name. The Pi says who signed a module: it never does.
+
+OFFICIAL = os.environ.get('DEVICE_MODULES_OFFICIAL', '/var/lib/kyle-pi/modules-official.json')   # the installer writes it
+SIGNED_DIR = os.environ.get('DEVICE_SIGNED_DIR', '/run/device-signed')    # root's: <name>.json, as the module last started
+SIGNERS_OF = ('kyle', 'reviewed')      # ours, or another maker's that we reviewed; else 'none'
+
+
+def folder_sum(folder):
+    """A SHA-256 over everything in a module's folder: each path, whether it runs, and its contents. A link or anything
+    that isn't a plain file or folder has no place in a signed module, so it changes the sum."""
+    h = hashlib.sha256()
+    def add(*parts):
+        for p in parts:
+            b = p if isinstance(p, bytes) else str(p).encode('utf-8', 'surrogateescape')
+            h.update(str(len(b)).encode() + b':' + b)
+    for root, dirs, files in os.walk(folder):
+        dirs.sort()
+        for name in sorted(dirs + files):
+            path = os.path.join(root, name)
+            st = os.lstat(path)
+            add(os.path.relpath(path, folder))
+            if stat.S_ISREG(st.st_mode):
+                f = hashlib.sha256()
+                with open(path, 'rb') as x:
+                    for chunk in iter(lambda: x.read(1 << 20), b''):
+                        f.update(chunk)
+                add('x' if st.st_mode & 0o100 else '-', f.digest())
+            else:
+                add('d' if stat.S_ISDIR(st.st_mode) else 'other')
+    return h.hexdigest()
+
+
+def read_official(path=None):
+    """{name: {version, sum, by, maker}} for the signed modules the installer put here. One from before 0.25 has no sum:
+    it counts as unsigned until it's installed again."""
+    try:
+        with open(path or OFFICIAL) as f:
+            o = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for name, r in (o.items() if isinstance(o, dict) else ()):
+        if isinstance(r, str):
+            r = {'version': r}
+        if isinstance(r, dict) and isinstance(r.get('version'), str):
+            out[name] = r
+    return out
+
+
+def check_signed(name, modules_dir=None, official=None):
+    """Who signed the module in this folder, as it is now: {by: kyle|reviewed|none, maker?}."""
+    r = (read_official() if official is None else official).get(name) or {}
+    if r.get('by') not in SIGNERS_OF or not r.get('sum'):
+        return {'by': 'none'}
+    try:
+        if folder_sum(os.path.join(modules_dir or MODULES_DIR, name)) != r['sum']:
+            return {'by': 'none'}
+    except OSError:
+        return {'by': 'none'}
+    return {'by': r['by'], **({'maker': str(r['maker'])[:80]} if r.get('maker') else {})}
+
+
+def signed_as(name):
+    """Who signed a module as it last started (device-module verify, run by its unit as root), or None before that."""
+    try:
+        with open(os.path.join(SIGNED_DIR, name + '.json')) as f:
+            r = json.load(f)
+        return r if isinstance(r, dict) and r.get('by') in SIGNERS_OF else {'by': 'none'}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {'by': 'none'}
+
+
+def shared_prefix(name, by):
+    """What a module's shared items are named under: ours tc.<name>, one we signed for its maker tcx.<name>, else <name>."""
+    return {'kyle': 'tc.', 'reviewed': 'tcx.'}.get(by, '') + name
 
 
 # ---- the socket: one JSON line each way, the caller known from the kernel (SO_PEERCRED)
@@ -408,6 +502,14 @@ class File:
         return f'File({self.name!r}, {self.bytes} bytes)'
 
 
+class Picture:
+    """A tool's answer with a picture for the AI (0.27): Picture(jpeg, value). jpeg is the bytes of a JPEG up to
+    MAX_PICTURE, value the rest of the answer. Kyle keeps the picture for an hour."""
+
+    def __init__(self, jpeg, value=None):
+        self.jpeg, self.value = jpeg, value
+
+
 class ToolError(Exception):
     """Raise from a tool for an answer the AI reads: ToolError('busy', 'It is printing.')."""
     def __init__(self, code, message):
@@ -504,6 +606,83 @@ def utc(t):
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
 
 
+class Shared:
+    """This module's items in the Pi's registry (0.25, device_registry.py): small JSON objects, up to 12 KB each, that
+    other modules may read. A name is the module's own ('speed') or another's in full ('tc.birds/place').
+
+    level: 'module' (only this module, the default), 'signed' (also the modules Kyle signed) or 'all'. The owner's AI
+    reads and changes items too, except a secret's value, which it can only replace."""
+
+    def __init__(self, module, socket_path=None):
+        self.module = module
+        self.path = socket_path or os.environ.get('DEVICE_REGISTRY_SOCKET', '/run/device-registry/registry.sock')
+        self.checks, self.watched, self.lock = {}, {}, threading.Lock()
+
+    def _ask(self, op, **a):
+        r = call(self.path, {'op': op, **a}, timeout=10)
+        if not r.get('ok'):
+            raise IPCError(r.get('code') or 'failed', r.get('error') or 'The registry didn\'t take it.')
+        return r.get('value')
+
+    def define(self, name, level=None, about=None, secret=None, check=None):
+        """Say what an item is: its level, one line about it for an AI, whether it's a secret. check(value) runs before
+        the owner's AI changes it: raise ToolError or ValueError with the reason to refuse. Say it at every start."""
+        full = self._ask('define', name=name, level=level, about=about, secret=secret, check=check is not None)['name']
+        if check:
+            self.checks[full] = check
+        else:
+            self.checks.pop(full, None)
+
+    def set(self, name, value, only_if_new=False, rev=None):
+        """Save it. True when saved; False with only_if_new when it has a value already. rev: the revision it must still
+        have (from read), else IPCError 'changed'."""
+        r = self._ask('set', name=name, value=value, only_if_new=only_if_new, rev=rev)
+        with self.lock:
+            if r['saved'] and r['name'] in self.watched:
+                self.watched[r['name']][1] = r['rev']   # its own change isn't news to it
+        return r['saved']
+
+    def read(self, name):
+        """(value, rev), or (None, None) when it isn't there or isn't this module's to read."""
+        r = self._ask('get', name=name)
+        return r['value'], r['rev']
+
+    def get(self, name):
+        return self.read(name)[0]
+
+    def delete(self, name):
+        return self._ask('delete', name=name)['deleted']
+
+    def list(self):
+        """The items this module may read, without their values."""
+        return self._ask('list')
+
+    def on_change(self, name, fn):
+        """fn(value) within about 5 s of someone else changing it; None once it's deleted. Not called for how it is now."""
+        full = name if '/' in name else self._ask('whoami')['prefix'] + '/' + name
+        with self.lock:
+            self.watched[full] = [fn, self.read(full)[1]]
+
+    def changed(self, names):
+        """The Pi says these changed (none named: any may have)."""
+        with self.lock:
+            due = [(n, w) for n, w in self.watched.items() if not names or n in names]
+        for n, w in due:
+            try:
+                value, rev = self.read(n)
+                if rev == w[1]:
+                    continue
+                w[1] = rev
+                w[0](value)
+            except Exception as e:
+                log(self.module.name + ': shared', n, type(e).__name__, str(e)[:160])
+
+    def check(self, name, value):
+        fn = self.checks.get(name)
+        if fn:
+            fn(value)
+
+
 class Module:
     def __init__(self, folder=None, state=None, socket_path=None, root_socket=None):
         self.folder = folder or os.environ.get('DEVICE_MODULE_DIR') or os.getcwd()
@@ -527,6 +706,7 @@ class Module:
         self.rows = Rows(os.path.join(self.state_dir, 'rows.json'))
         self.rows_about = None
         self.callers = {'kyle-helper', 'root'}
+        self.shared = Shared(self)
         # device-module-dev (a maker's tester, run as the maker): it names its own user so the module answers it.
         # The Pi's unit never sets this.
         if os.environ.get('DEVICE_MODULE_DEV_CALLER'):
@@ -621,9 +801,14 @@ class Module:
             finally:
                 for f in files:
                     f.close()
+            image = None
+            if isinstance(value, Picture):
+                image, value = value.jpeg, value.value
+                if not image.startswith(b'\xff\xd8\xff') or len(image) > MAX_PICTURE:
+                    return {'ok': False, 'code': 'too_big', 'error': f'A picture is a JPEG up to {MAX_PICTURE // 1024} KB.'}
             if len(json.dumps(value)) > MAX_ANSWER:
                 return {'ok': False, 'code': 'too_big', 'error': 'The answer is over 16 KB.'}
-            return {'ok': True, 'value': value}
+            return {'ok': True, 'value': value, **({'image': base64.b64encode(image).decode()} if image else {})}
         if op == 'state':
             return {'ok': True, 'value': {'busy': bool(self._safe(self.busy, False)), 'rev': self._rev(),
                                           'reading': self._safe(self.reading, None),
@@ -645,6 +830,16 @@ class Module:
             return {'ok': True, 'value': None}
         if op == 'dismissed':
             self._safe(lambda: self.on_dismiss(str(msg.get('job') or '')), None)
+            return {'ok': True, 'value': None}
+        if op == 'shared.changed':
+            names = [n for n in msg.get('names') or [] if isinstance(n, str)]
+            threading.Thread(target=self.shared.changed, args=(names,), daemon=True).start()
+            return {'ok': True, 'value': None}
+        if op == 'shared.check':
+            try:
+                self.shared.check(str(msg.get('name')), msg.get('value'))
+            except (ToolError, ValueError, TypeError, KeyError) as e:
+                return {'ok': False, 'code': 'refused', 'error': str(e)[:300] or 'The module refused that value.'}
             return {'ok': True, 'value': None}
         if op == 'stop':
             self._safe(self.on_stop, None)

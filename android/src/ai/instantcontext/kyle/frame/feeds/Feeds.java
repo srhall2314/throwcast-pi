@@ -57,6 +57,7 @@ public final class Feeds {
     final CameraFeed camera;
     final Sense sense;
     final SpeechPack pack;
+    final ModulesMessage modules;
     /** What the user agent said at start (tokens): Android's input list can change its answer later on some frames. */
     final boolean micListed, cameraListed;
 
@@ -84,20 +85,27 @@ public final class Feeds {
         });
         sense.log = new Sense.Log() { @Override public void line(String text) { Log.i(TAG, text); } };
         final Machine machineProbe = new Machine(this.context, host);
-        sense.declare = new Sense.Declare() {
-            @Override public boolean declare() {
-                try {
-                    JSONObject body = new JSONObject().put("v", 1).put("type", "streams").put("streams", declared(machineProbe.read()));
-                    boolean ok = send(body) != null;
-                    log("sense: streams " + (ok ? "declared" : "refused"));
-                    return ok;
-                } catch (Exception e) { return false; }
+        // What Kyle knows of this screen, module by module: at start, when it's connected again, and at each session's start.
+        modules = new ModulesMessage(new ModulesMessage.Screen() {
+            private JSONObject message;
+            @Override public String cookie() { return Feeds.this.host.cookie(); }
+            @Override public JSONObject message() throws Exception {
+                // Once a run: a reading that comes and goes (the network's name) isn't a change to tell.
+                if (message == null) message = ModulesMessage.of(version(Feeds.this.context), micListed, declared(machineProbe.read()));
+                return message;
             }
-        };
+            @Override public JSONObject send(JSONObject m) { return Feeds.this.send(m); }
+        }, sense.log);
+        sense.declare = new Sense.Declare() { @Override public boolean declare() { return modules.tell(); } };
+        modules.watch();
+    }
+
+    private static String version(Context c) {
+        try { return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName; } catch (PackageManager.NameNotFoundException e) { return "0"; }
     }
 
     /**
-     * The streams this screen declares (device streams, 0.10): what each holds in plain words, and the numbers worth
+     * The streams this screen has (device streams, 0.10; sent in ModulesMessage): what each holds in plain words, and the numbers worth
      * charting, from what this device has. Fields are this device's own, as Kyle Screens and the Pi declare theirs.
      */
     JSONArray declared(JSONObject sample) throws Exception {
@@ -242,7 +250,11 @@ public final class Feeds {
                 int status = http.getResponseCode();
                 lastStatus.set(status);
                 if (status == 429) { Thread.sleep(2000); continue; }
-                if (status != 200) { Log.w(TAG, bodyJson.optString("type") + " refused, HTTP " + status); return null; }
+                if (status != 200) {
+                    // Until it's connected, Kyle answers 403 to its modules, every 30 seconds: not worth a line each time.
+                    if (status != 403 || !"modules".equals(bodyJson.optString("type"))) Log.w(TAG, bodyJson.optString("type") + " refused, HTTP " + status);
+                    return null;
+                }
                 InputStream in = http.getInputStream();
                 StringBuilder s = new StringBuilder();
                 byte[] buf = new byte[4096];

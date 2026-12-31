@@ -1,0 +1,41 @@
+[Unit]
+Description=Device registry: the values this Pi's device modules keep and share, as kyle-registry
+Before=kyle-pi-helper.service
+
+[Service]
+# Its own user and no network (0.25): it holds secrets (a light bridge's key), so nothing that talks to the internet can
+# read them. device_registry.py says who gets what.
+User=kyle-registry
+Group=kyle-registry
+ExecStart=/usr/bin/python3 /usr/local/share/kyle-pi/device_registry.py
+Restart=always
+RestartSec=3
+StateDirectory=device-registry
+StateDirectoryMode=0700
+RuntimeDirectory=device-registry
+RuntimeDirectoryMode=0755
+Environment=PYTHONDONTWRITEBYTECODE=1
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

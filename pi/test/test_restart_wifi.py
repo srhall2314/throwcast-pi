@@ -37,7 +37,7 @@ class Reset(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(other, 'keep')))
         self.assertIn(os.path.join(state, 'keys.json'), gone)
         cmds = [c for c, _ in run.calls]
-        self.assertEqual(cmds[0], ['systemctl', 'stop', 'kyle-screen', 'kyle-pi-helper', 'device-module@*'])
+        self.assertEqual(cmds[0], ['systemctl', 'stop', 'kyle-screen', 'kyle-pi-helper', 'device-module@*', 'device-registry', 'sense-mic'])
         self.assertIn(['timedatectl', 'set-timezone', 'Etc/UTC'], cmds)
 
     def test_reset_keeps_the_monitors_saved_brightness(self):
@@ -272,6 +272,30 @@ class ScreenSide(unittest.TestCase):
         route = 'Iface\tDestination\tGateway\nwlan0\t00000000\t0104A8C0\nwlan0\t0004A8C0\t00000000\n'
         self.assertFalse(helper.no_network(lambda: route))
         self.assertTrue(helper.no_network(lambda: 'Iface\tDestination\tGateway\n'))
+
+    def test_our_own_page_shows_while_kyle_cant_load(self):
+        import tempfile
+        from unittest import mock
+        d = tempfile.mkdtemp()
+        pages = {k: os.path.join(d, k.lower()) for k in ('WIFI_PAGE', 'STARTING_PAGE')}
+        for p in pages.values():
+            open(p, 'w').close()
+        with mock.patch.multiple(helper, BEEN_ONLINE=os.path.join(d, 'been-online'), **pages):
+            def goes(error, waited, tried=99, route=True, online=True):
+                with mock.patch.object(helper, 'no_network', lambda: not route):
+                    return helper.while_waiting(error, waited, tried, lambda: online)
+            starting = 'file://' + pages['STARTING_PAGE'] + '#' + helper.SCREEN_URL
+            self.assertEqual(goes(True, 0), starting)                        # never left on Chromium's own page
+            self.assertIsNone(goes(False, 1, route=False))                   # no network: stays, and doesn't try
+            self.assertIsNone(goes(False, 1, online=False))
+            self.assertEqual(goes(False, 1), helper.SCREEN_URL)              # Kyle answers
+            self.assertIsNone(goes(False, 1, tried=3))                       # it just failed: not at once again
+            self.assertIn('offline=1&first=1', goes(False, 9, route=False))  # a new Pi: Wi-Fi after 8 s
+            helper.mark_online()
+            self.assertIsNone(goes(False, 9, route=False))                   # one that has been online waits 45 s
+            self.assertTrue(goes(False, 46, route=False).endswith('?offline=1'))
+            os.unlink(pages['STARTING_PAGE'])
+            self.assertEqual(goes(True, 1), helper.SCREEN_URL)               # without the page, as before
 
     def test_first_start_until_the_screen_has_shown(self):
         import tempfile

@@ -2,7 +2,7 @@
 
 An alarm clock that lives on the Pi: a schedule for each day, wake-up routines with sound on a USB speaker, and a sunrise on the owner's Philips Hue lights. The owner sets it up by talking to their AI. After that no AI and no internet is needed for an alarm to go off.
 
-Needs Kyle Pi 0.23 for its screen (`screen/`), a USB speaker (any small one that takes sound and power over USB) and, for the light, a Hue bridge on the same network.
+Needs Kyle Pi 0.25 for the shared Hue pairing, 0.23 for its screen (`screen/`), a USB speaker (any small one that takes sound and power over USB) and, for the light, a Hue bridge on the same network.
 
 ## Files
 
@@ -10,14 +10,23 @@ Needs Kyle Pi 0.23 for its screen (`screen/`), a USB speaker (any small one that
 |---|---|
 | `schedule.py` | Seven separate days that repeat, holidays, changes for one date. A date's change wins, then a holiday, then the week |
 | `routine.py` | What an alarm is like: light and sound points on a timeline that ends at the alarm time. Checks them, and holds the guide an AI reads (`GUIDE`) |
-| `hue.py` | Finds the bridge, pairs by its button, lists lights, sets one light by its own id. Never a room, group or scene |
+| `hue.py` | Finds the bridge, pairs by its button, keeps the pairing in the Pi's registry, lists lights, sets one light by its own id. The same file as in `modules/hue`: change both |
 | `lamps.py` | Walks the chosen lights along a routine |
 | `sound.py` | Finds the speaker, plays sounds in a loop at a volume that changes as it goes |
 | `engine.py` | Runs the alarms: sunrise, ringing, snooze, stop, previews, the checks the evening before |
 | `main.py` | The tools, the settings, the report |
 | `screen/` | The clock's screen app |
 
-It keeps `schedule.json`, `routines.json`, `settings.json`, `state.json`, `bridge.json` (the Hue key, readable by the module alone, never in an answer or a log) and `sounds/` in `/var/lib/device-modules/alarm`. Resetting the Pi erases them.
+It keeps `schedule.json`, `routines.json`, `settings.json`, `state.json` and `sounds/` in `/var/lib/device-modules/alarm`. Resetting the Pi erases them, and the shared items below.
+
+## What it shares
+
+| Item | What | Who reads it |
+|---|---|---|
+| `tc.home/hue.bridge` | The Hue pairing: `{"v": 1, "ip", "key", "cert", "id"}`. A secret, never in an answer or a log | Signed modules |
+| `tc.alarm/lights` | The lights chosen for the sunrise: `{"ids": [...]}` | Signed modules |
+
+The pairing belongs to the home, not to the alarm: whichever of our modules pairs first, the others use it. A `bridge.json` from alarm 0.1 moves over at the first start. A copy of this module that isn't signed keeps its own `bridge.json` instead. If the registry doesn't answer, an alarm still goes off, without the light, and the owner is told.
 
 ## Rules it keeps
 
@@ -36,7 +45,7 @@ Push `screen/` (`make_app push`), then:
 - a note with `app: alarm` in the board's night scene, for the clock face;
 - `status.view {"module": "alarm", "mode": "takeover", "app": "alarm"}`, so a sunrise and an alarm come over whatever is on the screen, day or night. Without it the Pi's plain card shows: a tap snoozes, and a second tap stops.
 
-A tap on the night face shows "Alarms": the next seven days, each to skip or change for that day only, and all alarms off or on. Stop ends the board's night.
+A tap on the night face shows "Alarms": the next seven days, each to skip or change for that day only, and all alarms off or on. From the start of a sunrise the time itself is the Stop button, with a line around it, and it stays as big as at night. While it rings, Snooze is under it; a tap beside Stop during a sunrise offers "Stay in bed". Stop ends the board's night.
 
 ## Sounds
 

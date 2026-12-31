@@ -33,10 +33,14 @@ getent group render >/dev/null || groupadd --system render
 id kyle >/dev/null 2>&1 || useradd --system --create-home --home-dir /home/kyle --shell /usr/sbin/nologin --comment 'Kyle screen kiosk' kyle
 usermod -a -G video,render,input,audio kyle
 id kyle-helper >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment 'Kyle screen helper' kyle-helper
+# kyle-registry (0.25): what device modules keep and share (device-registry), secrets included. No network.
+id kyle-registry >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment 'Device registry' kyle-registry
+# sense-mic (0.26): this Pi's mic, opened once and shared (sense_mic.py).
+id sense-mic >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment 'Shared mic' sense-mic
 passwd -l kyle >/dev/null
 # SSH never lets them in, keys or not.
 install -d /etc/ssh/sshd_config.d
-printf 'DenyUsers kyle kyle-helper dm-*\n' > /etc/ssh/sshd_config.d/kyle-screen.conf
+printf 'DenyUsers kyle kyle-helper kyle-registry sense-mic dm-*\n' > /etc/ssh/sshd_config.d/kyle-screen.conf
 systemctl reload ssh 2>/dev/null || true
 
 FIRST=
@@ -56,13 +60,13 @@ install -m 755 kyle-pi-root.py /usr/local/bin/kyle-pi-root
 install -m 755 device-module /usr/local/bin/device-module
 install -m 755 kyle-pi-feeds.py /usr/local/bin/kyle-pi-feeds
 install -m 755 kyle-update kyle-os-update /usr/local/bin/
-install -m 644 kyle-screen.service kyle-pi-helper.service kyle-pi-root.service device-module@.service kyle-update.service kyle-update.timer kyle-os-update.service kyle-os-update.timer /etc/systemd/system/
+install -m 644 kyle-screen.service kyle-pi-helper.service kyle-pi-root.service device-module@.service device-registry.service sense-mic.service kyle-update.service kyle-update.timer kyle-os-update.service kyle-os-update.timer /etc/systemd/system/
 install -d /usr/local/share/kyle-pi
 install -m 644 VERSION allowed_signers /usr/local/share/kyle-pi/
 # The module key's public half (our signed device modules); a build without it installs no catalog modules.
 [ -f module_signers ] && install -m 644 module_signers /usr/local/share/kyle-pi/
 # The helper's loader and what modules use (device_module: the socket and manifest; device_buffer: job history).
-install -m 644 device_module.py device_buffer.py module_host.py kyle_ipc.py wifi.html settings.html /usr/local/share/kyle-pi/
+install -m 644 device_module.py device_buffer.py device_registry.py sense_mic.py mic_remote.py mic_cards.py module_host.py kyle_ipc.py wifi.html starting.html settings.html /usr/local/share/kyle-pi/
 # No mouse pointer on the screen: a cursor theme of transparent pixels, which kyle-kiosk gives cage and Chromium
 # (KYLE_CURSOR=show in /etc/kyle-screen.conf brings the pointer back, for a Pi driven with an air mouse).
 python3 kyle-blank-cursors.py /usr/local/share/kyle-pi/cursors/default
@@ -100,6 +104,13 @@ chown -R kyle-helper:kyle-helper /var/lib/kyle-pi/screen
 # state is /var/lib/device-modules/<name>, its own (systemd's StateDirectory).
 install -d -m 755 /opt/device-modules
 install -d -m 700 /var/lib/device-sandbox
+# 0.26: the remote mic is the Pi's now, not the bird module's. Its pairing is copied once, before sense-mic first runs, so
+# nobody pairs again; birds lets go of its own copy when it next updates.
+OLD=/var/lib/device-modules/birds/outdoor.json
+if [ -f "$OLD" ] && [ ! -L "$OLD" ] && [ ! -e /var/lib/sense-mic/mic.json ]; then
+  install -d -o sense-mic -g sense-mic -m 700 /var/lib/sense-mic
+  install -o sense-mic -g sense-mic -m 600 "$OLD" /var/lib/sense-mic/from-birds.json
+fi
 
 # The kiosk's Chromium profile holds the screen's cookie (who it is to Kyle): it moves from pi to kyle, so the screen
 # stays paired. Chromium on Linux with --password-store=basic keeps cookies the same way under any user.
@@ -178,12 +189,12 @@ MODELS_URL=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
 # The webcam's mic and camera: kyle-helper reads them (groups audio and video, in its unit).
 
 systemctl daemon-reload
-systemctl enable seatd kyle-screen kyle-pi-root kyle-pi-helper kyle-update.timer kyle-os-update.timer
+systemctl enable seatd kyle-screen kyle-pi-root device-registry sense-mic kyle-pi-helper kyle-update.timer kyle-os-update.timer
 systemctl start kyle-update.timer kyle-os-update.timer
 # A running screen picks up the new version now; a new Pi starts at its reboot. Device modules keep running (a print
 # goes on); each picks up a new device_module.py at its own next start.
 if [ -n "$FIRST" ] || systemctl is-active --quiet kyle-screen; then
-  systemctl restart kyle-pi-root
+  systemctl restart kyle-pi-root device-registry sense-mic
   systemctl restart kyle-pi-helper kyle-screen
 fi
 echo "Kyle Pi client $(cat VERSION) installed."

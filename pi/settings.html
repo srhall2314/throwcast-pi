@@ -39,6 +39,7 @@ small { font-size: 2.4rem; color: #a7a29a; display: block; overflow: hidden; tex
 .bar { height: 5.2rem; border-radius: 2.6rem; background: #262320; overflow: hidden; }
 .bar i { display: block; height: 100%; background: #e88a2e; }
 .opt { display: grid; grid-template-columns: 27rem 1fr; align-items: center; gap: 2rem; }
+.opt .ab { font-size: 2rem; white-space: normal; overflow: visible; }
 .seg { display: flex; gap: 1.4rem; }
 .seg button { flex: 1; font-size: 2.9rem; height: 8.2rem; border-radius: 4.2rem; font-weight: 600; padding: 0 1rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .seg .on { background: #fff6e4; color: #2b1a05; }
@@ -49,6 +50,15 @@ small { font-size: 2.4rem; color: #a7a29a; display: block; overflow: hidden; tex
 .note { margin: 0; color: #a7a29a; text-align: center; min-height: 3.2rem; font-size: 2.6rem; }
 .err { color: #ff9b9b; }
 .busy { opacity: 0.6; }
+/* A module with more than three rows: smaller ones on a wide screen, and more height on a tall one. Past that it scrolls. */
+.body.many { justify-content: safe center; overflow-y: auto; }
+.many > * { flex: none; }
+@media (orientation: landscape) {
+  .body.many { gap: 1.1rem; }
+  .many .seg button { height: 6.4rem; }
+  .many .line { padding: 0.9rem 0.4rem; }
+}
+@media (orientation: portrait) { main:has(.many) { height: min(100vh, 84rem); } }
 </style></head>
 <body><main id="m"></main>
 <script>
@@ -64,6 +74,7 @@ small { font-size: 2.4rem; color: #a7a29a; display: block; overflow: hidden; tex
     alarm: '<circle cx="12" cy="13" r="7.5"/><path d="M12 9v4l2.5 2M4 5.5 6.5 3.5M20 5.5l-2.5-2"/>',
     birds: '<path d="M4 13c0-4 3-7 7-7 3 0 5 2 5 4l4 1-4 1.5c0 4-3 6.5-7 6.5H4l3-3c-2-.5-3-1.5-3-3zM12.5 9.5h.01"/>',
     printer: '<path d="M4 4v16h16M4 4h16v16M9 4v4h6V4M12 8v3M8 16h8"/>',
+    sense: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
     module: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/>'
   };
 
@@ -99,7 +110,7 @@ small { font-size: 2.4rem; color: #a7a29a; display: block; overflow: hidden; tex
     return t;
   }
   function line(a, b) { var l = el('div', 'line'); l.appendChild(el('span', '', a)); l.appendChild(el('span', '', b)); return l; }
-  function name(mod) { return mod.module.charAt(0).toUpperCase() + mod.module.slice(1); }
+  function name(mod) { return mod.module === 'sense' ? 'Mic' : mod.module.charAt(0).toUpperCase() + mod.module.slice(1); }
   function mod(n) { return ((data && data.modules) || []).filter(function (x) { return x.module === n; })[0]; }
 
   function shown(item, v) {
@@ -253,14 +264,17 @@ small { font-size: 2.4rem; color: #a7a29a; display: block; overflow: hidden; tex
   function modulePage(md) {
     var f = document.createDocumentFragment();
     f.appendChild(top(name(md), 'Back', function () { go('home'); }));
-    var b = el('div', 'body');
+    var b = el('div', md.items.length > 3 ? 'body many' : 'body');
     if (md.error) b.appendChild(el('p', 'note err', md.error));
     var buttons = el('div', 'rowb'), infos = el('div');
+    // The mic's rows come and go with its pairing: ask for them again.
+    function again() { if (md.module === 'sense') load(); }
     md.items.forEach(function (it) {
       var k = it.type === 'view' ? 'view' : it.key, v = md.values[k];
       function set(x) {
         return run(ask('set', { module: md.module, key: k, value: x }), function (r) {
           if (r && typeof r === 'object') Object.keys(r).forEach(function (kk) { md.values[kk] = r[kk]; });
+          again();
         });
       }
       if (it.type === 'number') {
@@ -270,14 +284,16 @@ small { font-size: 2.4rem; color: #a7a29a; display: block; overflow: hidden; tex
         } : null));
       } else if (it.type === 'choice' || it.type === 'view' || it.type === 'switch') {
         var o = el('div', 'opt'), seg = el('div', 'seg');
-        o.appendChild(el('span', '', it.label));
+        var lb = el('span', '', it.label);
+        if (it.type === 'switch' && it.about) { var ab = el('small', 'ab', it.about); lb.appendChild(ab); }
+        o.appendChild(lb);
         var choices = it.type === 'switch' ? [{ value: true, label: 'On' }, { value: false, label: 'Off' }] : it.choices;
         choices.forEach(function (c) { seg.appendChild(btn(c.value === v ? 'on' : '', c.label, function () { set(c.value); })); });
         o.appendChild(seg);
         b.appendChild(o);
       } else if (it.type === 'button') {
         buttons.appendChild(btn('go', it.label, function () {
-          run(ask('press', { module: md.module, action: it.action }), function () { note = it.label + ': done.'; });
+          run(ask('press', { module: md.module, action: it.action }), function (r) { note = (r && r.note) || it.label + ': done.'; again(); });
         }));
       } else if (it.type === 'info') {
         infos.appendChild(line(it.label, shown(it, v)));

@@ -3,9 +3,14 @@ hue: the owner's Philips Hue bridge over the home network (its local API, v2). F
 lights and sets the chosen ones, each by its own id: never a room, a group or a scene, so nothing else changes.
 
 The bridge's certificate is its own, signed by nobody a Pi knows. The one it shows while its button is pressed is kept,
-and nothing else is talked to after that. The key and the certificate's fingerprint stay in this module's folder.
+and nothing else is talked to after that. The pairing (address, key, the certificate's fingerprint) is an item in the
+Pi's registry that all of our modules share, so the button is pressed once for the home: class Pairing.
+
+The alarm and hue modules each carry this file, and a test checks the two are the same. Change both.
 """
-import hashlib, http.client, ipaddress, json, re, socket, ssl, struct, threading, time
+import hashlib, http.client, ipaddress, json, os, re, socket, ssl, struct, threading, time
+
+import device_module as dm
 
 MDNS = ('224.0.0.251', 5353)
 SERVICE = '_hue._tcp.local'
@@ -121,32 +126,145 @@ def request(ip, method, path, body=None, key=None, pin=None, timeout=5):
         c.close()
 
 
+ITEM = 'tc.home/hue.bridge'
+FORMAT = 1   # {v, ip, key, cert, id}: the version of what's in ITEM. A module that finds another one leaves it alone
+
+
+def checked(v):
+    """A pairing as it's kept, or ValueError with what's wrong. The owner's AI may replace it, so it's checked each time."""
+    if not isinstance(v, dict) or v.get('v') != FORMAT:
+        raise ValueError(f'A Hue pairing is {{"v": {FORMAT}, "ip", "key", "cert", "id"}}. Pairing with the bridge\'s button makes it.')
+    try:
+        ip = home_address(v.get('ip'))
+    except HueError as e:
+        raise ValueError(str(e))
+    if not isinstance(v.get('key'), str) or not re.fullmatch(r'[A-Za-z0-9_-]{10,200}', v['key']):
+        raise ValueError('key is the one the bridge gave when its button was pressed.')
+    if not isinstance(v.get('cert'), str) or not re.fullmatch(r'[0-9a-f]{64}', v['cert']):
+        raise ValueError('cert is the SHA-256 of the bridge\'s certificate, in hex.')
+    return {'v': FORMAT, 'ip': ip, 'key': v['key'], 'cert': v['cert'], 'id': str(v.get('id') or '').lower()[:40]}
+
+
+class Pairing:
+    """Where the pairing is kept: ITEM, for a copy of this module that Kyle signed. One that isn't signed can't have it,
+    and keeps its own in a file. A file from before the registry (alarm 0.1) moves over by itself."""
+
+    def __init__(self, shared, path, write=dm.private_write, log=dm.log):
+        self.shared, self.path, self.write, self.log = shared, path, write, log
+        self.own = False            # in the file, not shared
+        self.on_change = None       # fn(pairing or {}) when another module or the owner's AI changed it
+
+    def _file(self):
+        try:
+            with open(self.path) as f:
+                return checked({'v': FORMAT, **json.load(f)})
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def load(self):
+        """The pairing, {} when there's none, or HueError when the registry can't say."""
+        old = self._file()
+        try:
+            try:
+                self.shared.define(ITEM, level='signed', secret=True, check=checked,
+                                   about='The home\'s Hue bridge: its address and the key to its lights. Pairing with its button makes it.')
+            except dm.IPCError as e:
+                if e.code != 'not_yours':
+                    raise
+                self.own = True     # this copy isn't signed
+                return old
+            if old:
+                self.shared.set(ITEM, old, only_if_new=True)
+            got = self.read(self.shared.get(ITEM))
+            if old and old['id'] != got.get('id'):
+                self.own = True     # another bridge is the shared one: this module's lights are on its own
+                return old
+            if old:
+                os.remove(self.path)
+                self.log('hue: the pairing is shared with this Pi\'s other modules now')
+            self.shared.on_change(ITEM, lambda v: self.on_change and self.on_change(self.read(v)))
+            self.own = False
+            return got
+        except (dm.IPCError, OSError) as e:
+            if old:
+                self.log('hue: the pairing stays in its file for now:', type(e).__name__, str(e)[:120])
+                return old
+            raise HueError('offline', 'This Pi\'s shared items aren\'t answering, so the Hue pairing can\'t be read. Restarting the Pi may help.')
+
+    def read(self, v):
+        if v is None:
+            return {}
+        try:
+            return checked(v)
+        except ValueError as e:
+            self.log('hue: the shared pairing isn\'t one this module knows:', e)
+            return {}
+
+    def save(self, v):
+        """A new pairing."""
+        try:
+            if self.own:
+                self.write(self.path, json.dumps(v))
+            else:
+                self.shared.set(ITEM, v)
+        except (dm.IPCError, OSError):
+            raise HueError('offline', 'This Pi couldn\'t save the pairing. Try again.')
+
+    def moved(self, v):
+        """The bridge has a new address. The pairing to go on with: another module may have saved a newer one meanwhile."""
+        if self.own:
+            self.save(v)
+            return v
+        try:
+            now, rev = self.shared.read(ITEM)
+            now = self.read(now)
+            if now.get('key') != v['key']:
+                return now
+            self.shared.set(ITEM, v, rev=rev)
+        except (dm.IPCError, OSError) as e:
+            self.log('hue: the bridge\'s new address isn\'t saved:', type(e).__name__, str(e)[:120])
+        return v
+
+
 class Bridge:
-    def __init__(self, path, write, ask=request, find=discover, sleep=time.sleep, now=time.monotonic):
-        self.path, self.write, self.ask, self.find, self.sleep, self.now = path, write, ask, find, sleep, now
+    def __init__(self, store, module, ask=request, find=discover, sleep=time.sleep, now=time.monotonic):
+        self.store, self.module, self.ask, self.find, self.sleep, self.now = store, module, ask, find, sleep, now
         self.lock = threading.Lock()
         self.looked = -1e9
         self.pairing_until = 0
         self.pair_error = None
         self.warning = None
+        self.trouble = None     # why the pairing couldn't be read
+        self.settled = False    # read once; changes come by themselves from then on
+        self.saved = {}
+        store.on_change = self._changed
+        self.refresh()
+
+    def _changed(self, v):
+        self.saved = v
+
+    def refresh(self):
         try:
-            with open(path) as f:
-                self.saved = json.load(f)
-        except (OSError, ValueError):
-            self.saved = {}
+            self.saved, self.trouble, self.settled = self.store.load(), None, True
+        except HueError as e:
+            self.trouble = e
 
     @property
     def paired(self):
+        if not self.settled:
+            self.refresh()
         return bool(self.saved.get('key'))
 
     # pairing: its round button lets us in for about 30 s after it's pressed, so we ask again and again meanwhile
 
     def pair(self, address=None, seconds=300):
         """Look for the bridge now, then ask for a key for a while in the background."""
+        if not self.paired and self.trouble:
+            raise self.trouble   # nowhere to keep it: don't send anyone to the button
         ips = [home_address(address)] if address else self.find()
         if not ips:
             raise HueError('offline', 'No Hue bridge answered on this network. Check that it has power and is on the same '
-                           'network as this clock, or give its address (the Hue app: Settings, My Hue system).')
+                           'network as this Pi, or give its address (the Hue app: Settings, My Hue system).')
         with self.lock:
             busy = self.pairing_until > self.now()
             self.pairing_until, self.pair_error = self.now() + seconds, None
@@ -158,7 +276,11 @@ class Bridge:
         return self.pairing_until > self.now()
 
     def _pair(self, ips):
+        had = self.saved.get('key')
         while self.pairing():
+            if self.saved.get('key') not in (None, had):   # another module got there first: one key does for all
+                self.pairing_until = 0
+                return
             for ip in ips:
                 try:
                     if self.try_pair(ip):
@@ -170,26 +292,23 @@ class Bridge:
         self.pair_error = self.pair_error or 'Nobody pressed the bridge\'s button in time.'
 
     def try_pair(self, ip):
-        _, a, fp = self.ask(ip, 'POST', '/api', {'devicetype': 'kyle#alarm-clock', 'generateclientkey': True})
+        _, a, fp = self.ask(ip, 'POST', '/api', {'devicetype': f'kyle#{self.module}', 'generateclientkey': True})
         a = a[0] if isinstance(a, list) and a and isinstance(a[0], dict) else {}
         key = (a.get('success') or {}).get('username')
         if not key:
             return False  # error 101: the button hasn't been pressed
         _, c, _ = self.ask(ip, 'GET', '/api/config', None, None, fp)
-        self.saved = {'ip': ip, 'key': key, 'cert': fp, 'id': str((c or {}).get('bridgeid') or '').lower()}
-        self.write(self.path, json.dumps(self.saved))
+        new = {'v': FORMAT, 'ip': ip, 'key': key, 'cert': fp, 'id': str((c or {}).get('bridgeid') or '').lower()}
+        self.store.save(new)
+        self.saved = new
         return True
-
-    def forget(self):
-        self.saved = {}
-        self.write(self.path, '{}')
 
     # its lights
 
-    def call(self, method, path, body=None):
+    def call(self, method, path, body=None, again=False):
         """An API call. A bridge that moved to another address is found again, at most once a minute."""
         if not self.paired:
-            raise HueError('unpaired', 'No Hue bridge is paired: alarm.pair, then someone presses its button.')
+            raise self.trouble or HueError('unpaired', f'No Hue bridge is paired: {self.module}.pair, then someone presses its button.')
         s = self.saved
         try:
             code, a, _ = self.ask(s['ip'], method, path, body, s['key'], s['cert'])
@@ -202,7 +321,10 @@ class Bridge:
                 raise
             code, a, _ = self.ask(moved, method, path, body, s['key'], s['cert'])
         if code in (401, 403):
-            raise HueError('unpaired', 'The bridge no longer knows this clock: pair again (alarm.pair).')
+            self.refresh()   # another module may have paired again a moment ago
+            if not again and self.saved.get('key') not in (None, s['key']):
+                return self.call(method, path, body, again=True)
+            raise HueError('unpaired', f'The bridge no longer knows this Pi: pair again ({self.module}.pair).')
         if code == 429 or code == 503:
             raise HueError('offline', 'The Hue bridge is busy.')
         errors = (a or {}).get('errors') if isinstance(a, dict) else None
@@ -212,14 +334,14 @@ class Bridge:
         return a.get('data') or []
 
     def _moved(self):
+        s = self.saved
         for ip in self.find():
             try:
-                self.ask(ip, 'GET', '/api/config', None, None, self.saved['cert'])
+                self.ask(ip, 'GET', '/api/config', None, None, s['cert'])
             except HueError:
                 continue
-            if ip != self.saved['ip']:
-                self.saved = {**self.saved, 'ip': ip}
-                self.write(self.path, json.dumps(self.saved))
+            if ip != s['ip']:
+                self.saved = self.store.moved({**s, 'ip': ip})
             return ip
         return None
 
@@ -263,7 +385,7 @@ class Bridge:
 def light_id(v):
     """A light's own id and nothing else, since it goes into the address."""
     if not isinstance(v, str) or not re.fullmatch(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', v):
-        raise HueError('refused', 'That isn\'t a light\'s id: alarm.lights lists them.')
+        raise HueError('refused', 'That isn\'t a light\'s id: use one from the list of lights.')
     return v
 
 

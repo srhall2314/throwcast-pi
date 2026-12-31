@@ -87,16 +87,16 @@ if [ "$1" = --policy ]; then
   ORIGIN=$(printf '%s' "$KYLE_SCREEN_URL" | sed -n 's|^\(https\{0,1\}://[A-Za-z0-9.:-]*\).*|\1|p')
   [ -n "$ORIGIN" ] || { echo "kyle-kiosk: no origin in KYLE_SCREEN_URL; no policy written" >&2; rm -f "$P"; exit 0; }
   install -d -m 755 /etc/chromium/policies/managed
-  printf '{\n  "URLBlocklist": ["*"],\n  "URLAllowlist": ["%s", "file:///usr/local/share/kyle-pi/wifi.html", "file:///usr/local/share/kyle-pi/settings.html", "about:blank", "about:srcdoc"]\n}\n' "$ORIGIN" > "$P.tmp"
+  printf '{\n  "URLBlocklist": ["*"],\n  "URLAllowlist": ["%s", "file:///usr/local/share/kyle-pi/wifi.html", "file:///usr/local/share/kyle-pi/starting.html", "file:///usr/local/share/kyle-pi/settings.html", "about:blank", "about:srcdoc"]\n}\n' "$ORIGIN" > "$P.tmp"
   chmod 644 "$P.tmp" && mv "$P.tmp" "$P"
   exit 0
 fi
 K=$(cat /usr/local/share/kyle-pi/VERSION 2>/dev/null || echo 0.6)
 # chime and screen (0.16): declared as tools by the helper, not tokens here (Kyle device protocol, section 15).
-# Feeds (0.9): sense always; mic and camera when a USB mic or webcam is plugged in (the helper restarts us when that changes).
+# First, touch or remote (0.28.1: a touchscreen was called a remote). Feeds (0.9): sense always; mic and camera when a USB mic or webcam is plugged in (the helper restarts us when that changes).
 F=$(/usr/bin/python3 /usr/local/bin/kyle-pi-helper --tokens 2>/dev/null)
 V=$(/usr/bin/chromium --version 2>/dev/null | grep -o '[0-9][0-9]*\.[0-9.]*' | head -1)
-UA="Mozilla/5.0 (X11; Linux $(uname -m)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${V:-156.0.0.0} Safari/537.36 KyleClient/${K} (pi; remote; capture; client; restart; wifi; rotate; settings; apps; clock${F:+; $F})"
+UA="Mozilla/5.0 (X11; Linux $(uname -m)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${V:-156.0.0.0} Safari/537.36 KyleClient/${K} (pi; ${F:-remote}; capture; client; restart; wifi; rotate; settings; apps; clock)"
 # No pointer: a 7-inch touch monitor counts as a mouse, so cage drew an arrow mid-screen. Cage takes its
 # cursors from the theme named default on XCURSOR_PATH: ours is all transparent (install.sh). KYLE_CURSOR=show in
 # /etc/kyle-screen.conf keeps the normal pointer.
@@ -111,9 +111,15 @@ case "${KYLE_ROTATE:-auto}" in
   0) TURN= ;;
   *) echo "kyle-kiosk: KYLE_ROTATE is 0, 90, 180 or 270; not turned" >&2; TURN= ;;
 esac
+# With no network yet (no default route), the Pi's own page first, not Chromium's offline one: the helper opens the screen,
+# or the Wi-Fi page, from there (0.28.1).
+START=$KYLE_SCREEN_URL
+if [ -f /usr/local/share/kyle-pi/starting.html ] && ! awk 'NR > 1 && $2 == "00000000" { found = 1 } END { exit !found }' /proc/net/route 2>/dev/null; then
+  START="file:///usr/local/share/kyle-pi/starting.html#$KYLE_SCREEN_URL"
+fi
 # shellcheck disable=SC2086
 exec /usr/bin/cage -s -- $TURN /usr/bin/chromium --kiosk --ozone-platform=wayland --noerrdialogs --disable-infobars --no-first-run \
   --hide-crash-restore-bubble --password-store=basic --disable-features=Translate,MediaRouter --check-for-update-interval=31536000 \
   --disable-pinch --overscroll-history-navigation=0 \
   --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 \
-  --user-agent="$UA" "$KYLE_SCREEN_URL"
+  --user-agent="$UA" "$START"

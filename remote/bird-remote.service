@@ -1,0 +1,34 @@
+[Unit]
+Description=Bird remote: this Pi's USB mic, for the Pi that names the birds
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/share/bird-remote/bird-remote.py
+Restart=always
+RestartSec=5
+DynamicUser=yes
+SupplementaryGroups=audio
+StateDirectory=bird-remote
+StateDirectoryMode=0700
+Environment=PYTHONDONTWRITEBYTECODE=1
+# The home network and nothing beyond it.
+IPAddressAllow=localhost 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_INET
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+DevicePolicy=closed
+DeviceAllow=char-alsa rw
+
+[Install]
+WantedBy=multi-user.target

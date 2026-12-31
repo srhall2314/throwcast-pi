@@ -1,5 +1,5 @@
 #!/bin/bash
-# Updates this Pi's Kyle screen client: checks Kyle for a newer release and installs it.
+# Updates this Pi's Kyle screen client: checks our public repo's latest release for a newer one and installs it.
 # Run by kyle-update.timer (after boot, then every 6 hours) and by the client.update action
 # (kyle-pi-helper starts kyle-update.service).
 #
@@ -7,16 +7,23 @@
 # It's installed only when its signature checks against the key installed here
 # (/usr/local/share/kyle-pi/allowed_signers) and its version is newer than this one.
 set -euo pipefail
+# The latest release of the public repo. device-module has the same line. KYLE_UPDATE_URL in kyle-screen.conf overrides both.
+RELEASES=https://github.com/srhall2314/throwcast-pi/releases/latest/download
 
 main() {
-  . /etc/kyle-screen.conf
-  local base="${KYLE_UPDATE_URL:-${KYLE_SCREEN_URL%/screen*}/screen/clients}"
+  . "${KYLE_SCREEN_CONF:-/etc/kyle-screen.conf}"
+  # Off stops only the timer's checks (systemd sets TRIGGER_UNIT for those); someone asking for an update still gets it.
+  if [ "${KYLE_UPDATES:-on}" = off ] && [ -n "${TRIGGER_UNIT:-}" ]; then
+    echo "kyle-update: automatic updates are off (KYLE_UPDATES=off)"
+    return 0
+  fi
+  local base="${KYLE_UPDATE_URL:-$RELEASES}"
   local share=/usr/local/share/kyle-pi
   local cur; cur=$(cat "$share/VERSION" 2>/dev/null || echo 0)
   tmp=$(mktemp -d)  # global: the EXIT trap runs after main returns
   trap 'rm -rf "$tmp"' EXIT
 
-  curl -fsS --max-time 30 "$base/pi.json" -o "$tmp/pi.json"
+  curl -fsSL --proto-redir =https --max-time 30 "$base/pi.json" -o "$tmp/pi.json"
   # The manifest: { "version": "0.7", "tarball": "pi-0.7.tar.gz" }. A newer version prints "<version> <tarball>".
   local next
   next=$(python3 - "$tmp/pi.json" "$cur" <<'PY'
@@ -38,8 +45,8 @@ PY
   local v=${next% *} tarball=${next#* }
   # Device modules are their own services: installing core leaves them running (a print goes on).
   echo "kyle-update: $cur -> $v"
-  curl -fsS --max-time 120 "$base/$tarball" -o "$tmp/$tarball"
-  curl -fsS --max-time 30 "$base/$tarball.sig" -o "$tmp/$tarball.sig"
+  curl -fsSL --proto-redir =https --max-time 120 "$base/$tarball" -o "$tmp/$tarball"
+  curl -fsSL --proto-redir =https --max-time 30 "$base/$tarball.sig" -o "$tmp/$tarball.sig"
   ssh-keygen -Y verify -f "$share/allowed_signers" -I kyle-pi-release -n kyle-pi-update \
     -s "$tmp/$tarball.sig" < "$tmp/$tarball" >/dev/null
   mkdir "$tmp/x"

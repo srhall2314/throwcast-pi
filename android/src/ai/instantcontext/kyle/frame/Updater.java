@@ -5,6 +5,7 @@ import android.app.admin.DevicePolicyManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
@@ -34,11 +35,14 @@ import org.json.JSONObject;
  * - Otherwise (a tablet someone uses for other things): Android asks on screen, and
  *   someone presses Install once. BootReceiver opens the screen again after the update.
  *
+ * A TV reads android-tv.json instead, for its own build: the frames' build can be Home, and some
+ * TV sticks uninstall any app that can (README.md, Android TV).
+ *
  * Runs a few minutes after start, every 6 hours, and on client.update. Logs: adb logcat -s KyleUpdate.
  */
 public class Updater {
     static final String TAG = "KyleUpdate";
-    static final String MANIFEST = Server.ORIGIN + "/screen/clients/android.json";
+    static final String CLIENTS = Server.ORIGIN + "/screen/clients/";
     static final long FIRST_MS = 3 * 60 * 1000L, EVERY_MS = 6 * 60 * 60 * 1000L;
 
     private final Context ctx;
@@ -63,17 +67,20 @@ public class Updater {
         return dpm != null && dpm.isDeviceOwnerApp(ctx.getPackageName());
     }
 
+    /** Android TV: it gets the TV build. */
+    boolean tv() { return ctx.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK); }
+
     private void checkNow(String why) throws Exception {
-        JSONObject m = new JSONObject(new String(get(MANIFEST), "UTF-8"));
+        JSONObject m = new JSONObject(new String(get(CLIENTS + (tv() ? "android-tv.json" : "android.json")), "UTF-8"));
         int code = m.getInt("versionCode");
         String apk = m.getString("apk"), sha = m.getString("sha256");
-        if (!apk.matches("kyle-frame-[0-9.]+\\.apk") || !sha.matches("[0-9a-f]{64}")) throw new Exception("the manifest is malformed");
+        if (!apk.matches((tv() ? "kyle-tv" : "kyle-frame") + "-[0-9.]+\\.apk") || !sha.matches("[0-9a-f]{64}")) throw new Exception("the manifest is malformed");
         int mine = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionCode;
         if (code <= mine) { Log.i(TAG, why + ": up to date (" + mine + ")"); return; }
 
         Log.i(TAG, why + ": " + mine + " -> " + code + " (" + m.optString("versionName") + ")");
         File f = new File(ctx.getCacheDir(), "update.apk");
-        byte[] body = get(Server.ORIGIN + "/screen/clients/" + apk);
+        byte[] body = get(CLIENTS + apk);
         if (!hex(MessageDigest.getInstance("SHA-256").digest(body)).equals(sha)) throw new Exception("the download's sha256 doesn't match");
         FileOutputStream w = new FileOutputStream(f);
         try { w.write(body); } finally { w.close(); }

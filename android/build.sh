@@ -1,5 +1,6 @@
 #!/bin/bash
 # Builds kyle-frame.apk with the plain SDK tools: no Gradle, no AndroidX.
+# ./build.sh tv builds kyle-tv.apk: the same app, without asking to be Home (README.md, Android TV).
 # Needs a JDK (17) and ANDROID_HOME with platforms;android-23 and build-tools;34.0.0.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -8,7 +9,19 @@ BT=$SDK/build-tools/34.0.0
 JAR=$SDK/platforms/android-23/android.jar
 KEY=${KYLE_FRAME_KEY:-$HOME/.android/kyle-frame.keystore}
 OUT=build
+APK=kyle-frame.apk MANIFEST=AndroidManifest.xml
+case "${1:-}" in
+  "") ;;
+  tv) APK=kyle-tv.apk OUT=build/tv ;;
+  *) echo "Usage: ./build.sh [tv]" >&2; exit 1 ;;
+esac
 rm -rf $OUT && mkdir -p $OUT/classes $OUT/dex
+if [ "${1:-}" = tv ]; then
+  # Some TV sticks (TiVo Stream 4K) uninstall any app that can be Home, a second after it's installed.
+  MANIFEST=$OUT/AndroidManifest.xml
+  grep -v 'android.intent.category.HOME"' AndroidManifest.xml > $MANIFEST
+  [ $(($(wc -l < AndroidManifest.xml) - $(wc -l < $MANIFEST))) = 1 ] || { echo "Expected one HOME line in AndroidManifest.xml" >&2; exit 1; }
+fi
 
 # javac's errors must stop the build: an APK without its classes would still sign and install.
 javac -source 8 -target 8 -bootclasspath "$JAR" -classpath "$JAR" -d $OUT/classes $(find src -name '*.java') 2>&1 | { grep -v "bootstrap class path" || true; }
@@ -45,7 +58,7 @@ java -cp "$BT/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 23 --lib "
 (cd $OUT/speech/dex && zip -q ../../assets/kyle-speech.jar classes.dex)
 
 "$BT/aapt2" compile --dir res -o $OUT/res.zip
-"$BT/aapt2" link -o $OUT/base.apk --manifest AndroidManifest.xml -I "$JAR" --min-sdk-version 23 --target-sdk-version 28 -R $OUT/res.zip -A $OUT/assets --auto-add-overlay
+"$BT/aapt2" link -o $OUT/base.apk --manifest $MANIFEST -I "$JAR" --min-sdk-version 23 --target-sdk-version 28 -R $OUT/res.zip -A $OUT/assets --auto-add-overlay
 (cd $OUT/dex && zip -q ../base.apk classes.dex)
 "$BT/zipalign" -f 4 $OUT/base.apk $OUT/aligned.apk
 
@@ -63,5 +76,5 @@ else
   echo "No release key here: signing with your own, $KEY." >&2
 fi
 export PASS
-"$BT/apksigner" sign --ks "$KEY" --ks-pass env:PASS --ks-key-alias $ALIAS --out $OUT/kyle-frame.apk $OUT/aligned.apk
-echo "$OUT/kyle-frame.apk"
+"$BT/apksigner" sign --ks "$KEY" --ks-pass env:PASS --ks-key-alias $ALIAS --out $OUT/$APK $OUT/aligned.apk
+echo "$OUT/$APK"

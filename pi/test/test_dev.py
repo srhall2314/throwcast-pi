@@ -34,7 +34,7 @@ class Declarations(unittest.TestCase):
                {'name': 'toy.go', 'about': 'x', 'args': {'n': {'type': 'number', 'description': 'n', 'enum': ['a']}}}]
         for t in bad:
             self.assertTrue(self.errors([t]), t)
-        self.assertTrue(self.errors([{'name': f'toy.t{i}', 'about': 'x'} for i in range(33)]))
+        self.assertTrue(self.errors([{'name': f'toy.t{i}', 'about': 'x'} for i in range(65)]))
         self.assertTrue(self.errors(streams=[{'name': 'Bad Name'}]))
 
 
