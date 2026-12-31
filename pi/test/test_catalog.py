@@ -202,6 +202,79 @@ class Catalog(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertTrue(os.path.exists(os.path.join(self.mods, 'birds', 'mine')))
 
+    def cut(self, at):
+        """Update birds to 0.5.0, with the power going at the rename `at` (1: the old folder's, 2: the new one's), or (3) before the record."""
+        self.publish(('birds', '0.4.0', 'always'), by='kyle')
+        self.quiet(self.cli.add, 'birds')
+        self.publish(('birds', '0.5.0', 'always'), by='kyle')
+        class Cut(BaseException):
+            pass
+        real, settle, n = os.rename, self.cli.settle_swap, [0]
+        def rename(a, b):
+            n[0] += 1
+            if n[0] == at:
+                raise Cut
+            real(a, b)
+        def off():   # no code runs once the power is gone
+            if n[0]:
+                raise Cut
+        try:
+            os.rename, self.cli.settle_swap = rename, off
+            with self.assertRaises(Cut):
+                self.quiet(self.cli.update)
+        finally:
+            os.rename, self.cli.settle_swap = real, settle
+
+    def test_power_cut_while_a_module_goes_in(self):
+        for at, version in ((1, '0.4.0'), (2, '0.4.0'), (3, '0.5.0')):
+            with self.subTest(at=at):
+                self.cut(at)
+                self.assertEqual(self.by('birds'), 'kyle')          # its next start already puts it right
+                self.assertEqual(self.versions(), {'birds': version})
+                self.assertEqual(json.load(open(os.path.join(self.mods, 'birds', 'module.json')))['version'], version)
+                self.assertFalse(os.path.exists(self.cli.SWAP))
+                self.quiet(self.cli.update)
+                self.assertEqual(self.versions(), {'birds': '0.5.0'})
+                self.assertEqual(self.quiet(self.cli.remove, 'birds')[0], 0)
+
+    def test_a_folder_that_wont_go_in_leaves_the_old_one(self):
+        self.publish(('birds', '0.4.0', 'always'), by='kyle')
+        self.quiet(self.cli.add, 'birds')
+        self.publish(('birds', '0.5.0', 'always'), by='kyle')
+        real = os.rename
+        def rename(a, b):
+            if a.endswith('.new'):
+                raise OSError('no')
+            real(a, b)
+        try:
+            os.rename = rename
+            self.quiet(self.cli.update)
+        finally:
+            os.rename = real
+        self.assertEqual((self.by('birds'), self.versions()), ('kyle', {'birds': '0.4.0'}))
+
+    def test_only_plain_files_go_in(self):
+        for kind in (tarfile.LNKTYPE, tarfile.SYMTYPE, tarfile.FIFOTYPE):
+            self.publish(('birds', '0.4.0', 'always'))
+            path = os.path.join(self.serve, 'birds-0.4.0.tar.gz')
+            with tarfile.open(path, 'w:gz') as t:
+                t.add(os.path.join(self.t, 'src', 'birds', 'module.json'), arcname='./module.json')
+                i = tarfile.TarInfo('./x')
+                i.type, i.linkname = kind, './module.json'
+                t.addfile(i)
+            e = {'name': 'birds', 'version': '0.4.0', 'tarball': 'birds-0.4.0.tar.gz', 'sha256': self.cli.sha256(path)}
+            tmp = tempfile.mkdtemp(dir=self.t)
+            with self.assertRaisesRegex(ValueError, 'plain file'):
+                self.cli.install(e, os.environ['DEVICE_MODULES_URL'], tmp, {})
+            self.assertFalse(self.here('birds'))
+
+    def test_a_download_stays_on_https(self):
+        import urllib.request
+        go = lambda a, b: self.cli.HttpsStays().redirect_request(urllib.request.Request(a), None, 302, '', {}, b)
+        self.assertEqual(go('https://a.example/x', 'https://b.example/y').full_url, 'https://b.example/y')
+        with self.assertRaises(ValueError):
+            go('https://a.example/x', 'http://b.example/y')
+
     def test_not_in_the_library_or_badly_signed(self):
         self.publish(('birds', '0.4.0', 'always'))
         rc, out = self.quiet(self.cli.add, 'coffee')

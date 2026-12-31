@@ -778,6 +778,7 @@ class Printer:
         # marker: a file that's there while this Pi runs a print (touched as it goes), so a helper that starts again
         # mid-print (an update, a crash, a power cut) knows to turn the heaters off and say the print failed, and
         # kyle-update knows to wait. None: no marker (the tests, the status-only run).
+        # How long something has taken is counted on time.monotonic(): the Pi's clock jumps when it's set from the network.
         self.marker, self.marker_at = None, 0.0
         self.heat_since = None
         self.last_rx = 0.0
@@ -795,7 +796,7 @@ class Printer:
         self.lock = threading.Lock()          # one command in flight
         self.start_lock = threading.Lock()    # one print starting
         self.cv = threading.Condition()
-        self.reply, self.done, self.busy_at = None, None, 0.0
+        self.reply, self.done, self.busy_at = None, None, float('-inf')
         self.running, self.gen = False, 0
         self.connections = 0  # counts up each time it connects, so what depends on it (the tools declared) can redo it
         self.buf = b''
@@ -897,14 +898,14 @@ class Printer:
             with open(self.marker + '.part', 'w') as f:
                 json.dump(data, f)
             os.replace(self.marker + '.part', self.marker)
-            self.marker_at = time.time()
+            self.marker_at = time.monotonic()
         except OSError as e:
             log('printer: no print marker:', e)
 
     def _marker_touch(self):
         """While the print runs: kyle-update reads the marker's age, so one left behind doesn't hold updates for good."""
-        if self.marker and self.host and time.time() - self.marker_at > 30:
-            self.marker_at = time.time()
+        if self.marker and self.host and time.monotonic() - self.marker_at > 30:
+            self.marker_at = time.monotonic()
             try:
                 os.utime(self.marker)
             except OSError:
@@ -951,8 +952,8 @@ class Printer:
 
     def watch(self):
         g = self.gen
-        last_poll = time.time()
-        misses, started = 0, time.time()
+        last_poll = time.monotonic()
+        misses, started = 0, time.monotonic()
         while self.running and self.gen == g and self.fd is not None:
             time.sleep(0.5)
             self.tick()
@@ -961,18 +962,18 @@ class Printer:
             if self.host:
                 continue  # the print's own lines are going out: no polling (temperatures come by autoreport)
             self.idle_heat_check()
-            if time.time() - last_poll >= self.poll:
-                last_poll = time.time()
+            if time.monotonic() - last_poll >= self.poll:
+                last_poll = time.monotonic()
                 # One missed answer isn't a lost link (a Pi 4 dropped 7 times in 2 days, mostly seconds
                 # after connecting). Three in a row, or nothing at all heard for 30 s, is.
                 if self.send('M27') is None and self.fd is not None and not self.busy():
                     misses += 1
-                    if misses >= 3 or time.time() - max(self.last_rx, started) > 30:
+                    if misses >= 3 or time.monotonic() - max(self.last_rx, started) > 30:
                         raise ConnectionError(f'no answer to M27 ({misses} in a row)')
                     log('printer: no answer to M27; asking again')
                 else:
                     misses = 0
-                if time.time() - self.temps_at > max(15, 3 * (self.autoreport or 5)):
+                if time.monotonic() - self.temps_at > max(15, 3 * (self.autoreport or 5)):
                     self.send('M105')  # autoreport went quiet (a reset turns it off): ask, and turn it on again
                     if self.autoreport:
                         self.send(f'M155 S{self.autoreport}')
@@ -997,7 +998,7 @@ class Printer:
         self.updated_at = time.time()
 
     def busy(self):
-        return time.time() - self.busy_at < 5
+        return time.monotonic() - self.busy_at < 5
 
     # -- lines in and out
 
@@ -1014,7 +1015,7 @@ class Printer:
             if not chunk:
                 break  # the other end went away (a pty's master closed, a USB unplug)
             self.buf += chunk
-            self.last_rx = time.time()
+            self.last_rx = time.monotonic()
             while b'\n' in self.buf:
                 raw, self.buf = self.buf.split(b'\n', 1)
                 self.line(raw.decode('ascii', 'replace').strip())
@@ -1035,7 +1036,7 @@ class Printer:
         if 'done printing file' in l.lower():
             self.done_line = True
         if l.startswith('echo:busy') or l.startswith('busy:'):
-            self.busy_at = time.time()
+            self.busy_at = time.monotonic()
         low = l.lower()
         if low.startswith('error:'):
             self.error = l[6:].strip()[:200]
@@ -1086,7 +1087,7 @@ class Printer:
                 continue  # extra hotends: the first one is "nozzle"
             d = self.nozzle if kind == 'T' else self.bed
             d['c'], d['target'] = round(float(c), 1), round(float(target), 1)
-        self.temps_at = self.updated_at = time.time()
+        self.temps_at, self.updated_at = time.monotonic(), time.time()
 
     def progress(self, byte, total):
         if self.host:
@@ -1099,12 +1100,12 @@ class Printer:
             moved = byte != self.sd.get('byte')
             self.sd = {'printing': True, 'byte': byte, 'total': total, 'pct': round(byte * 100 / total, 1)}
             if moved or self.state not in ('printing', 'paused'):
-                self.sd_moved_at = time.time()
+                self.sd_moved_at = time.monotonic()
             if self.state != 'error':
                 # Marlin goes on saying "SD printing byte" while paused: a print whose byte hasn't moved in 30 s is paused.
                 # Not while it's heating (an M109/M190 wait holds the byte too).
                 heating = any(d['target'] and d['c'] is not None and d['c'] < d['target'] - 3 for d in (self.nozzle, self.bed))
-                self.state = 'paused' if time.time() - self.sd_moved_at > 30 and not heating else 'printing'
+                self.state = 'paused' if time.monotonic() - self.sd_moved_at > 30 and not heating else 'printing'
         self.updated_at = time.time()
 
     def send(self, line, timeout=5):
@@ -1124,14 +1125,14 @@ class Printer:
                 os.write(fd, (cmd + '\n').encode())
             except OSError as e:
                 raise ConnectionError(f'writing failed: {e}')
-            end = time.time() + timeout
-            sent_at = time.time()
+            end = time.monotonic() + timeout
+            sent_at = time.monotonic()
             with self.cv:
                 while self.done is None and self.fd is not None:
                     if stall:
-                        left = max(sent_at, self.last_rx) + stall - time.time()
+                        left = max(sent_at, self.last_rx) + stall - time.monotonic()
                     else:
-                        left = max(end, self.busy_at + timeout) - time.time()
+                        left = max(end, self.busy_at + timeout) - time.monotonic()
                     if left <= 0:
                         break
                     self.cv.wait(min(left, 0.5))
@@ -1275,7 +1276,7 @@ class Printer:
         note = note[:200] if isinstance(note, str) and note.strip() else None
         self.host = {'file': fid, 'name': meta['name'], 'line': 0, 'lines': meta['gcode']['lines'], 'layers': meta.get('layers') or [],
                      'est_s': meta['gcode'].get('est_s'), 'pause': False, 'resume': False, 'cancel': False, 'note': note,
-                     'started': time.time(), 'mode': {'abs': True, 'e_abs': True, 'f': None, 'e': 0.0},
+                     'started': time.monotonic(), 'mode': {'abs': True, 'e_abs': True, 'f': None, 'e': 0.0},
                      'clock': None, 'waits': 0}
         self.host_outcome = None
         self.state, self.error = 'printing', None
@@ -1322,7 +1323,7 @@ class Printer:
                     if h['clock'] is None and ((extrudes and self._heated(h)) or (first_layer is not None and h['line'] >= first_layer)):
                         self._start_clock(h)
                     if b and first_layer is not None and h['line'] == first_layer:
-                        b.event('first_layer', {'done_s': int(time.time() - h['started'])})
+                        b.event('first_layer', {'done_s': int(time.monotonic() - h['started'])})
             if outcome == 'finished':
                 self._transact(control('M400'), stall=self.stall)
         except (Stall, PrinterError, ConnectionError, OSError) as e:
@@ -1386,7 +1387,7 @@ class Printer:
 
     def _start_clock(self, h):
         """The print proper starts: the ETA counts from here, not from the heat-up."""
-        h['clock'] = {'t': time.time(), 'line': h['line']}
+        h['clock'] = {'t': time.monotonic(), 'line': h['line']}
         heat_s = int(h['clock']['t'] - h['started'])
         if self.buffer and self.buffer.current():
             self.buffer.event('heated', {'heat_s': heat_s, 'line': h['line']})
@@ -1402,7 +1403,7 @@ class Printer:
         c = h['clock']
         if not c:
             return None, 'heating'
-        done, left, dt = h['line'] - c['line'], h['lines'] - h['line'], time.time() - c['t']
+        done, left, dt = h['line'] - c['line'], h['lines'] - h['line'], time.monotonic() - c['t']
         if done <= 0 or dt < 5:
             # Too soon to measure: the slicer's estimate for what's left, if it gave one.
             return (int(h['est_s'] * left / max(1, h['lines'] - c['line'])) if h.get('est_s') else None), 'printing'
@@ -1512,7 +1513,7 @@ class Printer:
         h['cancel'] = True
         # A heat-up wait (M109, M190) holds every line after it (review C25). Firmware with the emergency parser takes M108
         # at once and ends the wait; without it, the cancel lands when the heating is done, and the answer says so.
-        heating = time.time() - self.busy_at < 5 or any(t.get('target') and (t.get('c') or 0) < t['target'] - 3 for t in (self.nozzle, self.bed))
+        heating = time.monotonic() - self.busy_at < 5 or any(t.get('target') and (t.get('c') or 0) < t['target'] - 3 for t in (self.nozzle, self.bed))
         ended_wait = False
         if self.caps.get('EMERGENCY_PARSER') and self.fd is not None:
             try:
@@ -1529,8 +1530,8 @@ class Printer:
         return {'state': 'cancelling', 'note': note}
 
     def _wait_for(self, done, secs, doing):
-        end = time.time() + secs
-        while time.time() < end and not done():
+        end = time.monotonic() + secs
+        while time.monotonic() < end and not done():
             time.sleep(0.1)
         return {'state': self.state, **({} if done() else {'note': f'Still {doing}: the printer finishes the move it\'s on first.'})}
 
@@ -1548,7 +1549,7 @@ class Printer:
             self._ctl(f'M104 S{int(nozzle)}')
         if bed:
             self._ctl(f'M140 S{int(bed)}')
-        self.heat_since = time.time()
+        self.heat_since = time.monotonic()
         if self.buffer:
             self.buffer.event('preheat', {'nozzle': nozzle, 'bed': bed})
         return {'nozzle_target': nozzle or self.nozzle['target'], 'bed_target': bed or self.bed['target'],
@@ -1570,8 +1571,8 @@ class Printer:
         if not on or self.state in ('printing', 'paused') or self.host:
             self.heat_since = None if not on else self.heat_since
             return
-        self.heat_since = self.heat_since or time.time()
-        if time.time() - self.heat_since > self.idle_heat:
+        self.heat_since = self.heat_since or time.monotonic()
+        if time.monotonic() - self.heat_since > self.idle_heat:
             for c in ('M104 S0', 'M140 S0'):
                 self._transact(control(c), 5)
             self.heat_since = None
@@ -1625,7 +1626,7 @@ class Printer:
                     'state': {'printing': 'Printing', 'heating': 'Heating', 'paused': 'Paused', 'cancelling': 'Cancelling'}.get(st, st.title()),
                     'pct': self.host_pct(), 'eta_s': eta,
                     'lines': [{'label': 'Nozzle', 'value': temp(snap['nozzle'])}, {'label': 'Bed', 'value': temp(snap['bed'])},
-                              {'label': 'Elapsed', 'value': f'{int((time.time() - h["started"]) // 60)} min'}]}
+                              {'label': 'Elapsed', 'value': f'{int((time.monotonic() - h["started"]) // 60)} min'}]}
         j = b.last_closed() if b else None
         if not j or j.get('outcome') not in ('finished', 'failed', 'cancelled') or time.time() - j['ended'] > 1800:
             return None

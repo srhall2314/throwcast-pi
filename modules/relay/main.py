@@ -55,27 +55,29 @@ def main():
     m = dm.Module(folder=HERE)
     relay = Relay(cfg['RELAY_PIN'], bool(cfg['RELAY_ACTIVE_LOW']))
     lock = threading.Lock()
+    # Counted on time.monotonic(), not the clock: the Pi's clock jumps when it's set from the network.
     run = {'since': None, 'until': None, 'by': None, 'n': 0}
 
     def switch_off(why):
         with lock:
+            if why == 'timer' and not (run['until'] and time.monotonic() >= run['until']):
+                return   # switched on again just now
             was, started = relay.on, run['since']
             relay.set(False)
             run.update(since=None, until=None, by=None)
         if was and why == 'timer':
-            mins = round((time.time() - started) / 60)
+            mins = round((time.monotonic() - started) / 60)
             m.notice(f'run{run["n"]}.finished', 'finished', 'Relay switched off', f'It was on for {mins} min, as asked.')
 
     # The watchdog: the time limit is enforced here, on the Pi, whatever the AI does or if it disappears.
     def watchdog():
         while True:
             time.sleep(1)
-            if run['until'] and time.time() >= run['until']:
-                switch_off('timer')
+            switch_off('timer')
     threading.Thread(target=watchdog, daemon=True).start()
 
     def iso(t):
-        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t)) if t else None
+        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + t - time.monotonic())) if t else None
 
     @m.tool('status', 'On or off, since when, and when it turns itself off.', ttl=10)
     def status(args):
@@ -91,7 +93,7 @@ def main():
             # Caps are checked here even though Kyle checks min and max: the module is the last word on safety.
             raise dm.ToolError('bad_args', f'minutes is 1 to {cfg["RELAY_MAX_MIN"]}.')
         with lock:
-            now = time.time()
+            now = time.monotonic()
             if not relay.on:
                 run.update(since=now, n=run['n'] + 1)
             relay.set(True)
@@ -106,7 +108,7 @@ def main():
 
     m.stream({'name': 'relay', 'kind': 'telemetry', 'about': 'On or off, and seconds left on the timer'})
     m.reading = lambda: {'stream': 'relay', 'data': {'on': relay.on,
-                                                    'left_s': max(0, round(run['until'] - time.time())) if run['until'] else 0}}
+                                                    'left_s': max(0, round(run['until'] - time.monotonic())) if run['until'] else 0}}
     m.on_stop = lambda: switch_off('stop')   # the Pi stops the module: make it safe first
     m.serve()
 

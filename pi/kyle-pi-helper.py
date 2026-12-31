@@ -825,7 +825,7 @@ class Page:
                                      data=json.dumps({'v': 1, 'command': command_id, 'image': data}).encode(),
                                      headers={'Content-Type': 'application/json', 'Cookie': f'{COOKIE}={secret}'})
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with OPENER.open(req, timeout=20) as r:
                 status = r.status
         except urllib.error.HTTPError as e:
             status = e.code
@@ -928,6 +928,8 @@ class Keys:
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """For a request with this screen's cookie or a source's key: urllib would send both on to wherever it's redirected."""
+
     def redirect_request(self, *a, **k):
         return None
 
@@ -1343,7 +1345,7 @@ class Apps:
             return None
         req = urllib.request.Request(SERVER + '/screen/keys', headers={'Cookie': f'{COOKIE}={secret}', 'Cache-Control': 'no-store'})
         try:
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with OPENER.open(req, timeout=15) as r:
                 return json.load(r)
         except Exception as e:
             log('keys: fetch failed:', type(e).__name__)
@@ -2307,7 +2309,7 @@ def as_screen(path, body, timeout=15, page=None):
     req = urllib.request.Request(SERVER + path, method='POST', data=json.dumps(body).encode(),
                                  headers={'Content-Type': 'application/json', 'Cookie': f'{COOKIE}={secret}'})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with OPENER.open(req, timeout=timeout) as r:
             raw = r.read()
             try:
                 return r.status, json.loads(raw) if raw else None
@@ -2334,7 +2336,7 @@ def fetch_file(h, page=None):
     f = tempfile.TemporaryFile()
     try:
         req = urllib.request.Request(url, headers={'Cookie': f'{COOKIE}={secret}'})
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with OPENER.open(req, timeout=60) as r:
             while True:
                 chunk = r.read(1 << 16)
                 if not chunk:
@@ -3200,7 +3202,7 @@ class Base:
     QUIET = 70   # s: Kyle sends something every 25 s; this long without is a dead line
 
     def __init__(self, cookie=None, opener=None, ack=None, sleep=time.sleep):
-        self.cookie, self.opener = cookie or current_cookie, opener or urllib.request.urlopen
+        self.cookie, self.opener = cookie or current_cookie, opener or OPENER.open
         self.ack, self.sleep = ack or (lambda body: as_screen('/screen/ack', body)), sleep
         self.told = None
 

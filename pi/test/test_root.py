@@ -126,7 +126,7 @@ class StartStop(unittest.TestCase):
             allow = [x for x in rules.get('IPAddressAllow', []) if x[0].isdigit()]
             self.assertNotIn('localhost', rules.get('IPAddressAllow', []))
             self.assertFalse(any(ipaddress.ip_address('127.0.0.1') in ipaddress.ip_network(x) for x in allow), net)
-            self.assertTrue({'any', '127.0.0.1'} & set(rules['IPAddressDeny']), net)
+            self.assertTrue({'any', '127.0.0.0/8'} & set(rules['IPAddressDeny']), net)
             self.assertTrue({'any', '::1'} & set(rules['IPAddressDeny']), net)
 
     def test_missing_packages_install_first(self):

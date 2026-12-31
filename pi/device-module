@@ -23,7 +23,7 @@ local folder has its name, and updates an installed one when the catalog has a n
 was removed isn't installed again by update, until it's added. A local module (one you put in /opt/device-modules
 yourself, or one of ours you changed by hand) is never touched.
 """
-import json, os, re, shutil, subprocess, sys, tempfile, urllib.request
+import contextlib, fcntl, json, os, re, shutil, stat, subprocess, sys, tempfile, urllib.request
 
 sys.path.insert(0, '/usr/local/share/kyle-pi')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -34,6 +34,7 @@ SHARE = '/usr/local/share/kyle-pi'
 # The latest release of the public repo. kyle-update has the same line.
 RELEASES = 'https://github.com/srhall2314/throwcast-pi/releases/latest/download'
 OFFICIAL = dm.OFFICIAL
+SWAP = OFFICIAL + '.swap'   # the module being put in place, until its record is written
 REMOVED = os.environ.get('DEVICE_MODULES_REMOVED', '/var/lib/kyle-pi/modules-removed.json')
 SIGNERS = os.environ.get('DEVICE_MODULE_SIGNERS', os.path.join(SHARE, 'module_signers'))
 TARBALL = re.compile(r'^[a-z][a-z0-9_]{0,28}-[0-9][0-9A-Za-z.+-]{0,40}\.tar\.gz$')
@@ -57,8 +58,17 @@ def catalog_url():
     return (conf.get('DEVICE_MODULES_URL') or conf.get('KYLE_UPDATE_URL') or RELEASES).rstrip('/')
 
 
+class HttpsStays(urllib.request.HTTPRedirectHandler):
+    """GitHub sends a download on to its file servers: over https only, as kyle-update's curl does."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.type == 'https' and not newurl.lower().startswith('https://'):
+            raise ValueError('it was sent on to an address that isn\'t https')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch(url, path, limit):
-    with urllib.request.urlopen(url, timeout=120) as r, open(path, 'wb') as f:
+    with urllib.request.build_opener(HttpsStays).open(url, timeout=120) as r, open(path, 'wb') as f:
         n = 0
         while True:
             chunk = r.read(1 << 20)
@@ -102,9 +112,71 @@ def read_official():
     return dm.read_official(OFFICIAL)
 
 
+def durable(path, data, mode):
+    """private_write, and on the card before it returns."""
+    dm.private_write(path, data)
+    os.chmod(path, mode)
+    os.sync()
+
+
 def write_official(official):
-    dm.private_write(OFFICIAL, json.dumps(official))
-    os.chmod(OFFICIAL, 0o644)
+    durable(OFFICIAL, json.dumps(official), 0o644)
+
+
+# ---- putting a module's folder in place. The folder and its record are two writes, and the power can go between them:
+# the folder would then not match its record, which is how a module its owner changed looks, and nothing would touch it
+# again. So what's about to go in is noted first, and the next command (or the module's start) finishes or undoes it.
+
+@contextlib.contextmanager
+def swap_lock():
+    with open(OFFICIAL + '.lock', 'w') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def swap_in(name, record):
+    """.<name>.new becomes the module, with its record."""
+    new, final, old = (os.path.join(dm.MODULES_DIR, n) for n in (f'.{name}.new', name, f'.{name}.old'))
+    with swap_lock():
+        settle_swap()
+        shutil.rmtree(old, ignore_errors=True)
+        durable(SWAP, json.dumps({'name': name, 'record': record}), 0o600)   # the new folder's files too
+        try:
+            if os.path.exists(final):
+                os.rename(final, old)
+            os.rename(new, final)
+        finally:
+            settle_swap()
+
+
+def settle_swap():
+    """Finish or undo the swap that was noted, if there is one. Under swap_lock."""
+    try:
+        with open(SWAP) as f:
+            s = json.load(f)
+        name, record = s['name'], s['record']
+        final, old = os.path.join(dm.MODULES_DIR, name), os.path.join(dm.MODULES_DIR, f'.{name}.old')
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        log('the note of an install can\'t be read:', type(e).__name__)
+        os.unlink(SWAP)
+        return
+    if os.path.exists(final):
+        if dm.folder_sum(final) == record['sum']:
+            write_official({**read_official(), name: record})
+        shutil.rmtree(old, ignore_errors=True)
+    elif os.path.exists(old):
+        os.rename(old, final)
+        log(name, 'is back as it was: its update didn\'t finish')
+    os.sync()
+    os.unlink(SWAP)
+
+
+def settle():
+    if os.path.exists(SWAP):
+        with swap_lock():
+            settle_swap()
 
 
 def changed_by_hand(name, official):
@@ -173,8 +245,9 @@ def install(entry, base, tmp, official):
     for root_, dirs, files in os.walk(new):
         for f in files + dirs:
             p = os.path.join(root_, f)
-            if os.path.islink(p):
-                raise ValueError('it has a link in it')
+            st = os.lstat(p)
+            if not (stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)):
+                raise ValueError('it has a link in it, or something else that isn\'t a plain file')
     # read_manifest wants the folder named as the module: check it under its own name in the temp folder
     check = os.path.join(tmp, name)
     shutil.copytree(new, check)
@@ -184,18 +257,11 @@ def install(entry, base, tmp, official):
     with open(os.path.join(new, '.signed'), 'w') as f:
         f.write(entry['version'])
     subprocess.run(['chmod', '-R', 'u=rwX,go=rX', new])
-    final = os.path.join(dm.MODULES_DIR, name)
-    old = os.path.join(dm.MODULES_DIR, f'.{name}.old')
-    shutil.rmtree(old, ignore_errors=True)
-    if os.path.exists(final):
-        os.rename(final, old)
-    os.rename(new, final)
-    shutil.rmtree(old, ignore_errors=True)
     # Catalogs from before 0.25 say nothing of who made a module: they held only ours.
     by = entry.get('by', 'kyle')
-    official[name] = {'version': entry['version'], 'sum': dm.folder_sum(final), 'by': by if by in dm.SIGNERS_OF else 'none',
+    official[name] = {'version': entry['version'], 'sum': dm.folder_sum(new), 'by': by if by in dm.SIGNERS_OF else 'none',
                       'maker': m['author']}
-    write_official(official)
+    swap_in(name, official[name])
     verify_module(name)   # now, not at its next start: one whose hardware is off isn't started
     # Stopped, not restarted: the helper starts it again within seconds, and that writes what this version may touch
     # (needs) and fetches its packages and files. A restart would keep the old version's permissions.
@@ -240,6 +306,7 @@ def add(name):
         if not e:
             log(name, 'isn\'t in Kyle\'s library')
             return 1
+        settle()
         official, here = read_official(), os.path.join(dm.MODULES_DIR, name)
         if os.path.exists(here) and name not in official:
             log(name, 'is a module of the owner\'s own here; it isn\'t replaced')
@@ -269,6 +336,7 @@ def add(name):
 def remove(name):
     """Take one of our signed modules off: stop it, remove its folder, its downloaded files and its cache/ (its other
     state, such as settings and logs, stays), and don't install it again on update. Never a local module, never while busy."""
+    settle()
     official, here = read_official(), os.path.join(dm.MODULES_DIR, name or '')
     if not dm.NAME.match(name or '') or not os.path.exists(here):
         log('no module', name, 'here')
@@ -296,6 +364,7 @@ def remove(name):
 
 def update():
     import module_host
+    settle()   # also with no network
     tmp = tempfile.mkdtemp()
     try:
         try:
@@ -377,6 +446,7 @@ def main(argv):
         print('The screen helper rescans within 5 s.')
         return 0
     if cmd == 'verify' and len(argv) == 2 and dm.NAME.match(argv[1]):
+        settle()
         verify_module(argv[1])
         return 0
     if cmd == 'busy':

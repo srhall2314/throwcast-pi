@@ -9,10 +9,11 @@ message, and each service answers only the users it names.
   serve(path, handle, allow={'kyle-helper'}, group='kyle-helper')   # handle(msg, fds, user) -> dict
   call(path, {'op': 'wifi.scan'}, timeout=60)                         # -> dict, or raises IPCError
 """
-import grp, json, os, pwd, socket, struct, threading
+import errno, grp, json, os, pwd, socket, struct, threading, time
 
 MAX_MSG = 256 * 1024
 MAX_FDS = 4
+MAX_OPEN = 32   # connections one user may have open to a service at once
 
 
 class IPCError(Exception):
@@ -65,14 +66,12 @@ def serve(path, handle, allow, group=None, mode=0o660, log=print):
     os.chmod(path, mode)
     s.listen(16)
 
-    def one(conn):
+    open_, lock = {}, threading.Lock()   # user -> connections being answered
+
+    def one(conn, user):
         fds = []
         try:
             conn.settimeout(30)
-            user = peer_user(conn)
-            if not ok(user):
-                log('ipc: refused a caller:', user)
-                return
             msg = _read_line(conn, fds)
             conn.settimeout(None)  # the answer may take a while (a Wi-Fi join, a slice)
             try:
@@ -82,6 +81,7 @@ def serve(path, handle, allow, group=None, mode=0o660, log=print):
             except Exception as e:
                 log('ipc:', msg.get('op') if isinstance(msg, dict) else '?', 'failed:', type(e).__name__, str(e)[:200])
                 out = {'ok': False, 'code': 'failed', 'error': 'It failed on the Pi.'}
+            conn.settimeout(30)
             conn.sendall(json.dumps(out).encode() + b'\n')
         except Exception as e:
             log('ipc:', type(e).__name__, str(e)[:120])
@@ -92,10 +92,41 @@ def serve(path, handle, allow, group=None, mode=0o660, log=print):
                 except OSError:
                     pass
             conn.close()
+            with lock:
+                open_[user] -= 1
 
     while True:
-        conn, _ = s.accept()
-        threading.Thread(target=one, args=(conn,), daemon=True).start()
+        try:
+            conn, _ = s.accept()
+        except OSError as e:
+            if e.errno not in (errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ENOBUFS, errno.ECONNABORTED):
+                raise
+            log('ipc: no more connections for now:', e.strerror)
+            time.sleep(0.2)
+            continue
+        try:
+            user = peer_user(conn)
+            if not ok(user):
+                log('ipc: refused a caller:', user)
+                conn.close()
+                continue
+            with lock:
+                full = open_.get(user, 0) >= MAX_OPEN
+                if not full:
+                    open_[user] = open_.get(user, 0) + 1
+            if full:   # one caller never uses up the service for the rest
+                conn.close()
+                continue
+        except Exception:   # gone already, or a caller that can't be named
+            conn.close()
+            continue
+        try:
+            threading.Thread(target=one, args=(conn, user), daemon=True).start()
+        except RuntimeError as e:
+            log('ipc: no thread for a caller:', str(e)[:80])
+            conn.close()
+            with lock:
+                open_[user] -= 1
 
 
 def call(path, msg, fds=(), timeout=60):

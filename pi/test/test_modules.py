@@ -632,13 +632,13 @@ class Pictures(unittest.TestCase):
             b = json.loads(req.data)
             order.append((req.full_url.rsplit('/', 1)[1], b['command'], req.headers['Cookie'].split('=', 1)[1]))
             return Answer()
-        opener = h.urllib.request.urlopen
+        opener = h.OPENER.open
         try:
-            h.modules, h.urllib.request.urlopen = self.host, post
+            h.modules, h.OPENER.open = self.host, post
             h.screen_cookie, h.current_cookie = (lambda p: None), (lambda: 'sekrit')
             h.NoPage().run({'id': 'c1', 'module': 'thing', 'action': 'look'}, 'base', lambda r: order.append(r))
         finally:
-            h.modules, h.urllib.request.urlopen, h.screen_cookie, h.current_cookie = real, opener, cookie, login
+            h.modules, h.OPENER.open, h.screen_cookie, h.current_cookie = real, opener, cookie, login
         self.assertEqual(order, [('capture', 'c1', 'sekrit'), {'status': 'done', 'result': {'on': True}}])
 
 

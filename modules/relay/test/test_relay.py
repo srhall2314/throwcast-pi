@@ -46,5 +46,26 @@ class Relay(unittest.TestCase):
         self.assertEqual(self.ask(op='run', action='status', args={})['value']['state'], 'off')
 
 
+    def test_the_time_limit_holds_when_the_clock_is_set_back(self):
+        self.tearDown()
+        os.unlink(self.sock)
+        # Minutes go by in seconds, and the clock goes back an hour once the relay is on.
+        back = os.path.join(self.tmp, 'back')
+        fast = ('import os, runpy, sys, threading, time\nm, t = time.monotonic, time.time\ntime.monotonic = lambda: m() * 60\n'
+                f'time.time = lambda: t() - (3600 if os.path.exists({back!r}) else 0)\n'
+                'sys.path.insert(0, os.getcwd())\nrunpy.run_path("main.py", run_name="__main__")\n')
+        env = {**os.environ, 'DEVICE_MODULE_STATE': self.tmp, 'DEVICE_MODULE_SOCKET': self.sock,
+               'DEVICE_MODULE_DEV_CALLER': getpass.getuser(), 'PYTHONPATH': PI}
+        self.p = subprocess.Popen([sys.executable, '-c', fast], cwd=FOLDER, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            if os.path.exists(self.sock):
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.ask(op='run', action='on', args={'minutes': 2})['value']['state'], 'on')
+        open(back, 'w').close()
+        time.sleep(4)
+        self.assertEqual(self.ask(op='run', action='status', args={})['value']['state'], 'off')
+
+
 if __name__ == '__main__':
     unittest.main()

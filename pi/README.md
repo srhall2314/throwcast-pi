@@ -3,7 +3,7 @@
 Chromium in kiosk mode under `cage` (a one-app Wayland compositor), started by systemd at boot, plus a small helper of ours beside it.
 
 - 0.16 (Kyle device protocol, section 15): the helper declares `chime.play`, `screen.wake` and `screen.sleep` as tools (by name alone; Kyle's contract applies) instead of the chime and screen user-agent tokens, and a `transcript` stream (kind transcript) when it has a mic. Mic lines go up as that stream's items, read as "room: …".
-- `kyle-kiosk` starts Chromium. It adds our client token to the user agent (`KyleClient/0.28.1 (pi; touch; mic; sense; capture; client; restart; wifi; rotate; settings; apps; clock)`: `touch` when a touchscreen is attached as it starts, else `remote`; with our version from `/usr/local/share/kyle-pi/VERSION` and Chromium's real version read at each start) and opens the debugging port on 127.0.0.1 only.
+- `kyle-kiosk` starts Chromium. It adds our client token to the user agent (`KyleClient/0.28.2 (pi; touch; mic; sense; capture; client; restart; wifi; rotate; settings; apps; clock)`: `touch` when a touchscreen is attached as it starts, else `remote`; with our version from `/usr/local/share/kyle-pi/VERSION` and Chromium's real version read at each start) and opens the debugging port on 127.0.0.1 only.
 - `kyle-pi-helper` (Python, standard library only) talks to Chromium over that port:
   - a watchdog that restarts `kyle-screen` when the page hasn't answered for 20 s (an agent's live drawing stuck in a loop);
   - the page's native bridge (`window.KyleNative`), with what the Android app 0.6 has:

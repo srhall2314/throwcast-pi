@@ -443,7 +443,7 @@ def manifest(name):
 
 def unit_dropin(m):
     """What the manifest asks for, as the module unit's drop-in: its groups, and no network when it needs none. With a
-    network, never this Pi's own 127.0.0.1 (Dec 24 review, finding 5): the kiosk's Chromium has its debugging port
+    network, never this Pi itself on 127.* (Dec 24 review, finding 5): the kiosk's Chromium has its debugging port
     there, and whoever reaches it has the screen's cookie. 127.0.0.53 is a local DNS resolver's, where there is one."""
     groups = ' '.join(['kyle-pi'] + [g for g in m['needs']['groups'] if group_exists(g)])
     lines = ['[Service]', f'SupplementaryGroups={groups}']
@@ -453,7 +453,7 @@ def unit_dropin(m):
         lines += ['IPAddressAllow=127.0.0.53 link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7',
                   'IPAddressDeny=any']
     else:
-        lines += ['IPAddressDeny=127.0.0.1 ::1']
+        lines += ['IPAddressAllow=127.0.0.53', 'IPAddressDeny=127.0.0.0/8 ::1']
     return '\n'.join(lines) + '\n'
 
 

@@ -528,7 +528,7 @@ class TestFixes(Base):
 
     def test_eta_from_the_rate_after_heating(self):
         self.start()
-        h = {'cancel': False, 'clock': {'t': time.time() - 60, 'line': 100}, 'line': 400, 'lines': 1000, 'est_s': 99999}
+        h = {'cancel': False, 'clock': {'t': time.monotonic() - 60, 'line': 100}, 'line': 400, 'lines': 1000, 'est_s': 99999}
         eta, phase = self.p.eta(h)
         self.assertEqual(phase, 'printing')
         self.assertAlmostEqual(eta, 120, delta=2)  # 300 lines a minute, 600 to go
