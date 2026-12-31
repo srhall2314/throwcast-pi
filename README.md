@@ -15,7 +15,8 @@ Tech preview. Expect changes.
 ## Start here
 
 - **Make your own device work with your AI:** [`MAKERS.md`](MAKERS.md).
-- **Set up a Pi:** a Pi 4 or 5 with Raspberry Pi OS Lite (64-bit) and a screen, then on the Pi:
+- **Set up a Pi from our card image:** for a Pi 4 or 5 with a screen. The newest `image-` [release](https://github.com/srhall2314/throwcast-pi/releases) has it. Open its `kyle-pi.rpi-imager-manifest` in [Raspberry Pi Imager](https://www.raspberrypi.com/software/) 2.0 or later and write it to a card of 16 GB or more. The Pi's screen then asks for your Wi-Fi.
+- **Or install it yourself:** a Pi 4 or 5 with Raspberry Pi OS Lite (64-bit) and a screen, then on the Pi:
 
   ```bash
   sudo apt install -y git
