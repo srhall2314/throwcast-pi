@@ -20,7 +20,7 @@ The other Python packages are listed in [`pi/feeds-requirements.txt`](pi/feeds-r
 
 - [BirdNET 3.0](https://zenodo.org/records/24162518) and its [geo model 4.0](https://github.com/birdnet-team/geomodel), by the BirdNET team: Apache-2.0. They don't endorse this module.
 - [onnxruntime](https://github.com/microsoft/onnxruntime): MIT.
-- In the repo: 15 drawings by John James Audubon from Wikimedia Commons, public domain. [`pictures.json`](modules/birds/pictures/pictures.json) has the source of each.
+- In the repo: 15 drawings from John James Audubon's *The Birds of America* (1827 to 1838), public domain. Images courtesy National Gallery of Art, Washington, CC0. [`pictures.json`](modules/birds/pictures/pictures.json) has the source of each.
 
 ## Alarm clock
 

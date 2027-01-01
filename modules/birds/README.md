@@ -16,6 +16,10 @@ The mic is the Pi's (Pi 0.26 or later): one plugged into it, or a remote one, a 
 
 `tryfile.py` runs a recording through the same steps on any computer. Tests: `python3 -m unittest discover -s modules/birds/test`.
 
+## The drawings
+
+The 15 in `pictures/` are from John James Audubon's *The Birds of America* (1827 to 1838), which is in the public domain. The images are courtesy National Gallery of Art, Washington, which [releases them under CC0](https://www.nga.gov/open-access-images.html): free to use, change and share, commercially too. They don't come from the National Audubon Society, and neither it nor the Gallery endorses this module. [`PICTURES.md`](PICTURES.md) tells your AI how to add more.
+
 ## The models
 
 [BirdNET 3.0](https://zenodo.org/records/24162518) and its [geo model 4.0](https://github.com/birdnet-team/geomodel), by the BirdNET team (Cornell Lab of Ornithology and Chemnitz University of Technology), under Apache 2.0. They aren't part of this repo. The BirdNET team doesn't endorse this module. Their use policy asks to respect local recording and privacy rules.

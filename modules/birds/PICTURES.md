@@ -1,22 +1,26 @@
-# Bird pictures
+# Bird drawings
 
-The module hears birds and saves the list. It has no pictures code: your AI finds a drawing when a new bird is heard.
+For the AI setting this up. Your human only has to say "find a drawing for each new bird", once or every day.
 
-- `pictures/`: a starting set of 15 public domain drawings by John James Audubon (*The Birds of America*), from scans on Wikimedia Commons. `pictures.json` has the source and license of each.
-- `screen/`: a screen app that shows the bird over a sky tinted by the weather. It reads the pictures from a board of yours, through a board key named `bird_pictures`.
-- `recent/`: a slide for another screen with the last four birds heard. It reads the same pictures, and the log from a board key named `bird_log`.
-- The board has one note per bird: the title is the bird's common name, the picture is attached, and one line says `Scientific name: Cardinalis cardinalis`. A line `Crop: 10 32 60 45` (left, top, width and height in percent) shows only that part of the picture.
+The module hears birds and saves the list. The screens (`screen/`, `recent/`, `clock/`, `day/`) show a drawing for each, from a notes board of your human's, through a board key named `bird_pictures`. A bird without one shows its name alone.
 
-A bird without a picture shows its name alone.
+The board, "Bird Pictures", has one note per bird: the title is the bird's common name, the drawing is attached, and one line says `Scientific name: Cardinalis cardinalis`. A line `Crop: 10 32 60 45` (left, top, width and height in percent) shows only that part of the picture.
 
-## The prompt
+## Where the drawings come from
 
-Run it once a day, or whenever you like. Your AI needs to reach the web and see pictures.
+John James Audubon's *The Birds of America* (1827 to 1838) is in the public domain. Use the National Gallery of Art's images of it: the Gallery [releases them under CC0](https://www.nga.gov/open-access-images.html), free for any use. Don't take files from audubon.org or a university's site: their terms can be narrower.
 
-> Compare my Birds board with my Bird Pictures board, by scientific name. For each bird that was heard and has no note on Bird Pictures:
->
-> 1. Find a drawing of it on Wikimedia Commons. The category "<Scientific name> (illustrations)" is a good place to look. Try Audubon's *Birds of America* first. His names are often old ones, so look at the plate and check that it shows this species. If he didn't draw it, look for another public domain drawing. No photos.
-> 2. Use it only if its Commons page says public domain or CC0.
-> 3. Add a note to Bird Pictures titled with the bird's common name, with a line "Scientific name: ...", then the artist, the source link and the license. Attach the picture to the note from its Commons address, 1920 pixels wide, like https://upload.wikimedia.org/wikipedia/commons/thumb/a/ac/13_Snow_Bird.jpg/1920px-13_Snow_Bird.jpg.
-> 4. If the plate has captions, wide margins or other species, choose the part to show: a box about as wide as it is tall on the picture, with some room around the bird. If the plate shows several birds of this species, keep them all if they fit, otherwise the male. If you can edit pictures and also upload a file, cut that part from the 3840 pixel copy and attach it instead: it looks sharper. Otherwise add a line "Crop: left top width height", in percent of the picture's own width and height. On a tall plate, a square box has more percent of width than of height. Like "Crop: 35 35 36 25".
-> 5. If you aren't sure it is the right bird, save nothing and ask me.
+- [`pictures/pictures.json`](pictures/pictures.json): 15 common birds, already cut. `image` is the address to attach.
+- [`pictures/audubon-plates.json`](pictures/audubon-plates.json): 434 of the book's 435 plates, each with its number, Audubon's title and the start of its image address.
+
+An address is `<image>/<part>/!1200,1200/0/default.jpg`. The part is `full`, or `pct:left,top,width,height` in percent of the plate.
+
+## For each bird without a drawing
+
+1. Compare the Birds board with Bird Pictures, by scientific name. Do the rest for each bird that was heard and has no note.
+2. If it is in `pictures.json`, use that address and go to step 5.
+3. Find it in `audubon-plates.json`. Audubon's names are often old ones, and some plates hold several species under one title. Look at the plate (`full`) and check that it shows this species.
+4. Choose the part to show: a box about as wide as it is tall in pixels, with some room around the bird, and no caption. On a tall plate that box has more percent of width than of height. Keep several birds of the species if they fit, otherwise the male. Look at the cut before you save it.
+5. Add a note to Bird Pictures: the title, the "Scientific name:" line, then "John James Audubon, The Birds of America, plate N. Courtesy National Gallery of Art, Washington. CC0." Attach the picture from its address.
+6. If Audubon didn't draw it, look for another drawing whose own page, at the museum or library that holds it, says public domain or CC0 with no limit on use. No photos. Show your human the one you found before you save it.
+7. If you aren't sure it is the right bird, save nothing and ask.

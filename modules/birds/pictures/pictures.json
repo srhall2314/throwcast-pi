@@ -5,9 +5,11 @@
   "file": "catharus-guttatus.jpg",
   "artist": "John James Audubon",
   "plate": 58,
-  "audubon_name": "Hermit Thrush",
-  "source_page": "https://commons.wikimedia.org/wiki/File:58_Hermit_Thrush.jpg",
-  "license": "Public domain",
+  "print_title": "Hermit Thrush",
+  "source_page": "https://www.nga.gov/artworks/32199",
+  "image": "https://api.nga.gov/iiif/3513caf5-c6fa-4e70-89a0-0177bd9615ca/pct:11.5,26.5,80.8,54.4/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
   "doubt": null
  },
  {
@@ -16,9 +18,11 @@
   "file": "thryothorus-ludovicianus.jpg",
   "artist": "John James Audubon",
   "plate": 78,
-  "audubon_name": "Great Carolina Wren",
-  "source_page": "https://commons.wikimedia.org/wiki/File:78_Great_Carolina_Wren.jpg",
-  "license": "Public domain",
+  "print_title": "Great Carolina Wren",
+  "source_page": "https://www.nga.gov/artworks/32219",
+  "image": "https://api.nga.gov/iiif/717e2851-8da3-4df9-8c5e-fd52393ca533/pct:38.6,6.9,53.5,36.8/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
   "doubt": null
  },
  {
@@ -27,9 +31,11 @@
   "file": "corvus-brachyrhynchos.jpg",
   "artist": "John James Audubon",
   "plate": 156,
-  "audubon_name": "American Crow",
-  "source_page": "https://commons.wikimedia.org/wiki/File:156_American_Crow.jpg",
-  "license": "Public domain",
+  "print_title": "American Crow",
+  "source_page": "https://www.nga.gov/artworks/32297",
+  "image": "https://api.nga.gov/iiif/2ec5dedc-69d8-4c93-9b9c-7ec39806bab4/pct:15.3,43.5,59.6,41.3/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
   "doubt": null
  },
  {
@@ -38,9 +44,11 @@
   "file": "dryobates-pubescens.jpg",
   "artist": "John James Audubon",
   "plate": 112,
-  "audubon_name": "Downy Woodpecker",
-  "source_page": "https://commons.wikimedia.org/wiki/File:112_Downy_Woodpecker.jpg",
-  "license": "Public domain",
+  "print_title": "Downy Woodpecker",
+  "source_page": "https://www.nga.gov/artworks/32253",
+  "image": "https://api.nga.gov/iiif/172ce7a3-bff1-42fd-bd18-e06f2a512098/pct:27.9,26.5,51.4,41.3/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
   "doubt": null
  },
  {
@@ -49,9 +57,11 @@
   "file": "bombycilla-cedrorum.jpg",
   "artist": "John James Audubon",
   "plate": 43,
-  "audubon_name": "Cedar Bird",
-  "source_page": "https://commons.wikimedia.org/wiki/File:43_Cedar_Bird.jpg",
-  "license": "Public domain",
+  "print_title": "Cedar Bird",
+  "source_page": "https://www.nga.gov/artworks/32184",
+  "image": "https://api.nga.gov/iiif/a6eff729-08bf-4ed5-b0a4-cb004c8fef06/pct:9.6,28.8,86.0,54.8/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
   "doubt": null
  },
  {
@@ -60,9 +70,11 @@
   "file": "cyanocitta-cristata.jpg",
   "artist": "John James Audubon",
   "plate": 102,
-  "audubon_name": "Blue Jay",
-  "source_page": "https://commons.wikimedia.org/wiki/File:102_Blue_Jay.jpg",
-  "license": "Public domain",
+  "print_title": "Blue Jay",
+  "source_page": "https://www.nga.gov/artworks/32243",
+  "image": "https://api.nga.gov/iiif/7147358e-0cd0-456c-a293-4dc057c2eaa8/pct:13.5,9.8,76.9,64.2/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
   "doubt": null
  },
  {
@@ -71,9 +83,11 @@
   "file": "turdus-migratorius.jpg",
   "artist": "John James Audubon",
   "plate": 131,
-  "audubon_name": "American Robin",
-  "source_page": "https://commons.wikimedia.org/wiki/File:131_American_Robin.jpg",
-  "license": "Public domain",
+  "print_title": "American Robin",
+  "source_page": "https://www.nga.gov/artworks/32272",
+  "image": "https://api.nga.gov/iiif/b20db293-fd69-429c-811b-e8d92fad703a/pct:19.3,26.2,70.1,47.6/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
   "doubt": null
  },
  {
@@ -82,9 +96,11 @@
   "file": "baeolophus-bicolor.jpg",
   "artist": "John James Audubon",
   "plate": 39,
-  "audubon_name": "Crested Titmouse",
-  "source_page": "https://commons.wikimedia.org/wiki/File:39_Crested_Titmouse.jpg",
-  "license": "Public domain",
+  "print_title": "Crested Titmouse",
+  "source_page": "https://www.nga.gov/artworks/32180",
+  "image": "https://api.nga.gov/iiif/7bdf23d5-cd61-4634-91cd-b81baef980b1/pct:3.7,10.7,93.7,64.2/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
   "doubt": null
  },
  {
@@ -93,9 +109,11 @@
   "file": "haemorhous-mexicanus.jpg",
   "artist": "John James Audubon",
   "plate": 424,
-  "audubon_name": "I. Lazuli Finch - 2. Crimson-necked Bull-Finch - 3. Gray-crowned Linnet - 4. Cow-pen Bird - 5. Evening Grosbeak - 6. Brown Longspur",
-  "source_page": "https://commons.wikimedia.org/wiki/File:424_I._Lazuli_Finch_-_2._Crimson-necked_Bull-Finch_-_3._Gray-crowned_Linnet_-_4._Cow-pen_Bird_-_5._Evening_Grosbeak_-_6._Brown_Longspur.jpg",
-  "license": "Public domain",
+  "print_title": "Lazuli Finch",
+  "source_page": "https://www.nga.gov/artworks/32565",
+  "image": "https://api.nga.gov/iiif/02ab1c2b-97bd-470e-97b3-46f29e2004c2/pct:33.0,15.9,42.3,14.7/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
   "doubt": null
  },
  {
@@ -104,9 +122,11 @@
   "file": "sphyrapicus-varius.jpg",
   "artist": "John James Audubon",
   "plate": 190,
-  "audubon_name": "Yellow bellied Woodpecker",
-  "source_page": "https://commons.wikimedia.org/wiki/File:190_Yellow_bellied_Woodpecker.jpg",
-  "license": "Public domain",
+  "print_title": "Yellow-bellied Woodpecker",
+  "source_page": "https://www.nga.gov/artworks/32331",
+  "image": "https://api.nga.gov/iiif/774bf11a-35bf-4af2-bd86-cfdf6896c22d/pct:9.4,12.4,65.3,40.6/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
   "doubt": null
  },
  {
@@ -115,9 +135,11 @@
   "file": "cardinalis-cardinalis.jpg",
   "artist": "John James Audubon",
   "plate": 159,
-  "audubon_name": "Cardinal Grosbeak",
-  "source_page": "https://commons.wikimedia.org/wiki/File:159_Cardinal_Grosbeak.jpg",
-  "license": "Public domain",
+  "print_title": "Cardinal Grosbeak",
+  "source_page": "https://www.nga.gov/artworks/32300",
+  "image": "https://api.nga.gov/iiif/a097ad8e-185d-4b53-854e-d6767257a7de/pct:7.6,14.8,92.4,69.9/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
   "doubt": null
  },
  {
@@ -126,10 +148,12 @@
   "file": "poecile-carolinensis.jpg",
   "artist": "John James Audubon",
   "plate": 160,
-  "audubon_name": "Black-capped Titmouse",
-  "source_page": "https://commons.wikimedia.org/wiki/File:160_Black-capped_Titmouse.jpg",
-  "license": "Public domain",
-  "doubt": "Titled Black-capped Titmouse and filed on Commons under Black-capped Chickadee; the two look nearly the same."
+  "print_title": "Black-capped Titmouse",
+  "source_page": "https://www.nga.gov/artworks/32301",
+  "image": "https://api.nga.gov/iiif/abce42b3-1341-4f10-93ab-23022454f727/pct:30.1,19.9,64.8,46.6/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
+  "doubt": "Audubon called it Black-capped Titmouse, a name also used for the Black-capped Chickadee; the two look nearly the same."
  },
  {
   "sci": "Sitta carolinensis",
@@ -137,9 +161,11 @@
   "file": "sitta-carolinensis.jpg",
   "artist": "John James Audubon",
   "plate": 152,
-  "audubon_name": "White-breasted Black-capped Nuthatch",
-  "source_page": "https://commons.wikimedia.org/wiki/File:152_White-breasted_Black-capped_Nuthatch.jpg",
-  "license": "Public domain",
+  "print_title": "White-breasted Black-capped Nuthatch",
+  "source_page": "https://www.nga.gov/artworks/32293",
+  "image": "https://api.nga.gov/iiif/c9d5dfc9-90d2-4f25-b419-29ba22fd982c/pct:17.6,27.8,65.7,52.0/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
   "doubt": null
  },
  {
@@ -148,9 +174,11 @@
   "file": "regulus-satrapa.jpg",
   "artist": "John James Audubon",
   "plate": 183,
-  "audubon_name": "Goldon-crested-Wren",
-  "source_page": "https://commons.wikimedia.org/wiki/File:183_Goldon-crested-Wren.jpg",
-  "license": "Public domain",
+  "print_title": "Golden-Crested Wren",
+  "source_page": "https://www.nga.gov/artworks/32324",
+  "image": "https://api.nga.gov/iiif/a32be8d0-1898-4162-8e80-c895008e00f3/pct:7.2,19.0,68.6,46.8/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
   "doubt": null
  },
  {
@@ -159,9 +187,11 @@
   "file": "melanerpes-carolinus.jpg",
   "artist": "John James Audubon",
   "plate": 416,
-  "audubon_name": "I. Hairy Woodpecker - 2. Red-bellied Woodpecker - 3. Red-shafted Woodpecker - 4. Lewis' Woodpecker - 5. Red-breasted Woodpecker",
-  "source_page": "https://commons.wikimedia.org/wiki/File:416_I._Hairy_Woodpecker_-_2._Red-bellied_Woodpecker_-_3._Red-shafted_Woodpecker_-_4._Lewis%27_Woodpecker_-_5._Red-breasted_Woodpecker.jpg",
-  "license": "Public domain",
+  "print_title": "Hairy Woodpecker",
+  "source_page": "https://www.nga.gov/artworks/32557",
+  "image": "https://api.nga.gov/iiif/af7b0df0-0339-48fe-8083-af5f1a16d89a/pct:37.2,4.4,49.4,32.0/!1200,1200/0/default.jpg",
+  "license": "CC0",
+  "credit": "Courtesy National Gallery of Art, Washington",
   "doubt": null
  }
 ]
