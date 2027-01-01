@@ -1,46 +1,78 @@
-# Builds the bird remote's card image on GitHub's Arm computer, starts it once with no network, and puts it on a draft
-# release. A tag bird-remote-<version> starts it, or Run workflow. Nothing is public until someone publishes the draft.
+# Builds the bird remote's two card images on GitHub's Arm computer: 64-bit for the Zero 2 W, 32-bit for the older Zero W.
+# It tests each with no network and puts both on a draft release. Nothing is public until someone publishes the draft.
+# Only Run workflow starts it: a tag would too, and publishing the draft makes one.
 name: Bird remote image
 on:
-  push:
-    tags: ['bird-remote-*']
   workflow_dispatch:
 permissions:
   contents: write   # the draft release
+  id-token: write   # the signed record of what built it
+  attestations: write
 concurrency:
   group: bird-remote-image
 jobs:
   image:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
-      - run: |
-          sudo apt-get update -q && sudo apt-get install -yq systemd-container parted xz-utils
-          V=$(sed -n "s/^VERSION = '\(.*\)'$/\1/p" remote/bird-remote.py); echo "V=$V" >> "$GITHUB_ENV"; echo "TAG=bird-remote-$V" >> "$GITHUB_ENV"
-      - name: Build and start-test
-        run: sudo remote/image/build.sh --out "$RUNNER_TEMP/image"
+      - name: Version
+        run: |
+          V=$(sed -n "s/^VERSION = '\(.*\)'$/\1/p" remote/bird-remote.py); [ -n "$V" ]
+          echo "V=$V" >> "$GITHUB_ENV"; echo "TAG=bird-remote-$V" >> "$GITHUB_ENV"
+          # A published release is never replaced; a draft is.
+          if [ "$(gh release view "bird-remote-$V" --json isDraft -q .isDraft 2>/dev/null)" = false ]; then
+            echo "bird-remote-$V is already published: bump VERSION in remote/bird-remote.py" >&2; exit 1
+          fi
+      - name: Tools
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq systemd-container parted xz-utils qemu-user-static
+          # The Zero W's programs run under emulation. 64-bit Arm Linux leaves the 32-bit Arm emulator unregistered.
+          if [ ! -e /proc/sys/fs/binfmt_misc/qemu-arm ]; then
+            Q=$(command -v qemu-arm-static || command -v qemu-arm)
+            printf '%s\n' ':qemu-arm:M::\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:'"$Q"':OCPF' \
+              | sudo tee /etc/binfmt.d/qemu-arm.conf
+            sudo systemctl restart systemd-binfmt
+          fi
+          cat /proc/sys/fs/binfmt_misc/qemu-arm; df -h / "$RUNNER_TEMP"
+      # One at a time: both use the same mount folders.
+      - name: Build and start-test, Zero 2 W
+        run: sudo remote/image/build.sh --out "$RUNNER_TEMP/zero2w" --board zero2w
+      - name: Build and test, Zero W
+        run: sudo remote/image/build.sh --out "$RUNNER_TEMP/zerow" --board zerow
       - name: Compress, and make the file for Raspberry Pi Imager
         run: |
-          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/image"
-          remote/image/package.sh "$RUNNER_TEMP/image/bird-remote-$V.img" "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          mkdir "$RUNNER_TEMP/files"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/zero2w" "$RUNNER_TEMP/zerow"
+          mv "$RUNNER_TEMP"/zero2w/*.img* "$RUNNER_TEMP"/zerow/*.img* "$RUNNER_TEMP/files/"
+          remote/image/package.sh "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" \
+            "$RUNNER_TEMP/files/bird-remote-$V.img" "$RUNNER_TEMP/files/bird-remote-zerow-$V.img"
+          ls -l "$RUNNER_TEMP/files"; cat "$RUNNER_TEMP/files/bird-remote.rpi-imager-manifest"
+      - name: Sign a record of the code they were built from
+        if: ${{ !github.event.repository.private }}   # GitHub offers it for public repos only
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ runner.temp }}/files/*.img.xz
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: logs
           path: |
-            ${{ runner.temp }}/image/*.log
-            ${{ runner.temp }}/image/*.txt
+            ${{ runner.temp }}/zero*/*.log
+            ${{ runner.temp }}/zero*/*.txt
           retention-days: 14
       - name: Draft release
         run: |
-          cd "$RUNNER_TEMP/image"
-          # A published release is never replaced; a draft is.
-          if [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>/dev/null)" = false ]; then
-            echo "$TAG is already published: bump VERSION in remote/bird-remote.py" >&2; exit 1
-          fi
+          cd "$RUNNER_TEMP/files"
+          {
+            echo "Open \`bird-remote.rpi-imager-manifest\` in Raspberry Pi Imager 2.0 or later. It has the image for each board."
+            echo; echo "**The Zero 2 W image hasn't been tried on a real Zero 2 W yet**, only in a virtual start."
+            for n in "bird-remote-$V" "bird-remote-zerow-$V"; do
+              echo; cat "$n.img.txt"; echo; echo "SHA-256 of $n.img.xz: $(cut -d' ' -f1 "$n.img.xz.sha256")"
+            done
+          } > notes.txt
           gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
-          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Bird remote card image $V" \
-            --notes-file "bird-remote-$V.img.txt" *.img.xz *.img.xz.sha256 bird-remote.rpi-imager-manifest
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Bird remote card images $V" \
+            --notes-file notes.txt *.img.xz *.img.xz.sha256 bird-remote.rpi-imager-manifest

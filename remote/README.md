@@ -1,12 +1,14 @@
 # Remote mic (bird remote)
 
-A Pi Zero 2 W (or the older Zero W) with a USB mic, placed where the birds are, say. It sends its sound over your Wi-Fi to the Pi it's paired with, which shares it with its modules, like [birds](../modules/birds). No screen, no account, and it names nothing itself.
+A Pi Zero W or Zero 2 W with a USB mic, placed where the birds are, say. It sends its sound over your Wi-Fi to the Pi it's paired with, which shares it with its modules, like [birds](../modules/birds). No screen, no account, and it names nothing itself.
 
 ## Make one
 
-You need a Pi Zero 2 W or Zero W (each has its own image), a 5 V supply, a microSD card (8 GB or more), a micro-USB to USB-A adapter and a wired USB mic that records at 44.1 kHz or more. The mic goes in the socket marked USB, not PWR IN.
+You need a Pi 4 or 5 already running Kyle on the same network, a Pi Zero W or Zero 2 W (each has its own image), a 5 V supply, a microSD card (8 GB or more), a micro-USB to USB-A adapter and a wired USB mic that records at 44.1 kHz or more. The mic goes in the socket marked USB, not PWR IN.
 
-1. Open `bird-remote.rpi-imager-manifest` in Raspberry Pi Imager (2.0 or later) and pick Bird remote. In its settings, enter your Wi-Fi. The Zero only joins 2.4 GHz networks.
+**We've run this on a Zero W. The Zero 2 W image has only had a virtual start, never a real board.** If you try it, tell us how it went in an issue.
+
+1. Open `bird-remote.rpi-imager-manifest` in Raspberry Pi Imager (2.0 or later) and pick your board, then Bird remote. In its settings, enter your Wi-Fi. The Zero only joins 2.4 GHz networks.
 2. Write the card, put it in the Zero with the mic attached, and give it power. The first start takes a few minutes.
 3. On your account page, open a Pi on the same network: under Mic it shows "Remote mic nearby". Press Pair. Or tell your AI to pair it (`sense.mic`). On the Pi's own Settings screen: Mic, Remote.
 
