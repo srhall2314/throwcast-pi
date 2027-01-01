@@ -8,7 +8,7 @@ You need a Pi 4 or 5 already running Kyle on the same network, a Pi Zero W or Ze
 
 **We've run this on a Zero W. The Zero 2 W image has only had a virtual start, never a real board.** If you try it, tell us how it went in an issue.
 
-1. Open `bird-remote.rpi-imager-manifest` in Raspberry Pi Imager (2.0 or later) and pick your board, then Bird remote. In its settings, enter your Wi-Fi. The Zero only joins 2.4 GHz networks.
+1. Download [`bird-remote.rpi-imager-manifest`](https://github.com/srhall2314/throwcast-pi/releases/download/bird-remote-0.2.0/bird-remote.rpi-imager-manifest) and open it in Raspberry Pi Imager (2.0 or later) and pick your board, then Bird remote. In its settings, enter your Wi-Fi. The Zero only joins 2.4 GHz networks.
 2. Write the card, put it in the Zero with the mic attached, and give it power. The first start takes a few minutes.
 3. On your account page, open a Pi on the same network: under Mic it shows "Remote mic nearby". Press Pair. Or tell your AI to pair it (`sense.mic`). On the Pi's own Settings screen: Mic, Remote.
 
